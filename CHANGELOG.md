@@ -1,3 +1,13 @@
+## 10.12.2026
+
+```diff
+[fixed]
++ Unload no longer cancels the caller's loader thread or workers reassigned to a replacement library
++ Unload preserves the global Library reference if a replacement was loaded during cleanup
++ Shared hidden-UI parent containers are no longer treated as script-owned instances during cleanup
++ GUI parenting falls back to CoreGui when gethui returns a detached cached container
+```
+
 ## 28.09.2026
 
 ```diff
