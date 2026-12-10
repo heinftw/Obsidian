@@ -1906,11 +1906,26 @@ local function SafeParentUI(Instance: Instance, Parent: Instance | () -> Instanc
             DestinationParent = Parent
         end
 
+        --// An older unload (or the executor) may have detached the cached
+        --// hidden UI root. Parenting succeeds there, but nothing will render.
+        if not DestinationParent or not DestinationParent:IsDescendantOf(game) then
+            DestinationParent = CoreGui
+        end
+
         Instance.Parent = DestinationParent
     end)
 
     if not (success and Instance.Parent) then
         Instance.Parent = Library.LocalPlayer:WaitForChild("PlayerGui", math.huge)
+    end
+
+    --// gethui/protectgui can lazily create shared executor containers while
+    --// our Instance.new hook is active. They are hosts, not script-owned UI:
+    --// destroying them on unload breaks every later UI using the cached root.
+    local Ancestor = Instance.Parent
+    while Ancestor do
+        Trk.insts[Ancestor] = nil
+        Ancestor = Ancestor.Parent
     end
 end
 
