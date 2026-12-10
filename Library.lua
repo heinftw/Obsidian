@@ -15263,9 +15263,11 @@ function Library:Unload()
         ScreenGui:Destroy()
     end
 
-    --// Cancel script threads
+    --// Cancel owned workers, never the caller's loader thread. A subsequent
+    --// execution can reuse that thread while this instance is being unloaded.
     for Thread in pairs(Trk.threads) do
-        if Thread ~= Co then
+        local Owner = Track.owners[Thread]
+        if Thread ~= Co and Thread ~= MainThread and (Owner == nil or Owner == Trk) then
             if not pcall(task.cancel, Thread) then
                 pcall(coroutine.close, Thread)
             end
@@ -15335,7 +15337,10 @@ function Library:Unload()
     Library.KeybindFrame = nil
     Library.KeybindContainer = nil
 
-    getgenv().Library = nil
+    --// An unload callback may have loaded a replacement while cleanup yielded.
+    if getgenv().Library == Library then
+        getgenv().Library = nil
+    end
 end
 
 getgenv().Library = Library

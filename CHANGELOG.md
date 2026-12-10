@@ -1,3 +1,11 @@
+## 10.12.2026
+
+```diff
+[fixed]
++ Unload no longer cancels the caller's loader thread or workers reassigned to a replacement library
++ Unload preserves the global Library reference if a replacement was loaded during cleanup
+```
+
 ## 28.09.2026
 
 ```diff
