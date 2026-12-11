@@ -280,7 +280,21 @@ local function IsValidFolderPath(Name: string): boolean
     return typeof(Name) == "string" and (
         Trim(Name) ~= "" and 
         not Name:match("^%s*$") and 
-        not Name:find('[<>:"|%?%*%z]')
+        not Name:find('[<>:"|%?%*%z]') and
+        not Name:find("%.%.") and
+        not Name:find("^[/\\]")
+    )
+end
+
+--// Config/theme names are appended directly to a filesystem path. Without
+--// this check a name like "../../other/file" escaped the settings folder and
+--// could read, overwrite or delete files outside it.
+local function IsValidFileName(Name: string): boolean
+    return typeof(Name) == "string" and (
+        Trim(Name) ~= "" and
+        not Name:find("[/\\%z]") and
+        not Name:find("%.%.") and
+        not Name:find('^[%s%.]+$')
     )
 end
 
@@ -320,6 +334,10 @@ end
 
 --// Files helper \\--
 local function GetConfigPath(ConfigName: string): false | string
+    if not IsValidFileName(ConfigName) then
+        return false
+    end
+
     local CurrentSettingsPath = GetCurrentSettingsPath()
     return if CurrentSettingsPath == false then false else string.format("%s/%s.json", CurrentSettingsPath, ConfigName)
 end
@@ -340,19 +358,38 @@ function SaveManager:SetLoadingOrder(Enabled: boolean, Order: {string}?)
     SaveManager.LoadingOrder = typeof(Order) == "table" and Order or SaveManager.LoadingOrder
 end
 
-function SaveManager:SetIgnoreIndexes(Indexes: {string}?)
+function SaveManager:SetIgnoreIndexes(Indexes: {string}?, Append: boolean?)
     assert(typeof(Indexes) == "table", "Expected table, got " .. typeof(Indexes))
+
+    --// Adds to the ignore list rather than replacing it, so calls compose:
+    --// IgnoreThemeSettings() followed by SetIgnoreIndexes({...}) used to drop
+    --// the theme ignores. Pass Append = false to start a fresh list.
+    if Append == false then
+        SaveManager.Ignore = {}
+    end
 
     for _, Index in Indexes do
         SaveManager.Ignore[Index] = true
     end
 end
 
+--// Undo a previous SetIgnoreIndexes/IgnoreThemeSettings call for these
+--// indexes; without this an ignored index stayed ignored for the whole session.
+function SaveManager:ClearIgnoreIndexes(Indexes: {string}?)
+    assert(typeof(Indexes) == "table", "Expected table, got " .. typeof(Indexes))
+
+    for _, Index in Indexes do
+        SaveManager.Ignore[Index] = nil
+    end
+end
+
+SaveManager.ThemeSettingsIndexes = {
+    "BackgroundColor", "MainColor", "AccentColor", "OutlineColor", "FontColor", "FontFace", "BackgroundImage",
+    "ThemeManager_ThemeList", "ThemeManager_CustomThemeList", "ThemeManager_CustomThemeName", "ThemeManager_ThemeJSON"
+}
+
 function SaveManager:IgnoreThemeSettings()
-    SaveManager:SetIgnoreIndexes({
-        "BackgroundColor", "MainColor", "AccentColor", "OutlineColor", "FontColor", "FontFace", "BackgroundImage",
-        "ThemeManager_ThemeList", "ThemeManager_CustomThemeList", "ThemeManager_CustomThemeName", "ThemeManager_ThemeJSON"
-    })
+    SaveManager:SetIgnoreIndexes(SaveManager.ThemeSettingsIndexes)
 end
 
 --// Folders \\--
@@ -436,6 +473,10 @@ function SaveManager:RefreshConfigList()
 
     local FileNames = {}
     for _, FilePath in Files do
+        --// Atomic writes stage "<name>.json.tmp" and "<name>.json.bak" next to
+        --// the real file; listing them would show phantom entries.
+        if FilePath:match("%.tmp$") or FilePath:match("%.bak$") then continue end
+
         local RawFileName = FilePath:match("(.+)%..+$")
         if not RawFileName then continue end
 
@@ -539,11 +580,68 @@ function SaveManager:Save(ConfigName: string): (boolean, string?)
         return false, EncodeErrorMessage
     end
 
-    local SuccessWrite, ErrorMessage = pcall(writefile, ConfigPath, EncodedData)
+    --// Write to a scratch file first, verify it, then replace the real config.
+    --// A failed/partial write used to truncate the existing config with no
+    --// way to recover the previous contents.
+    local TempPath = ConfigPath .. ".tmp"
+    local SuccessWrite, ErrorMessage = pcall(writefile, TempPath, EncodedData)
     if not SuccessWrite then
+        pcall(delfile, TempPath)
         return false, "Failed to write config file: " .. tostring(ErrorMessage)
     end
 
+    local SuccessVerify, Verified = pcall(readfile, TempPath)
+    if not (SuccessVerify and typeof(Verified) == "string" and Verified == EncodedData) then
+        pcall(delfile, TempPath)
+        return false, "Failed to verify config file"
+    end
+
+    --// Executors expose no rename, so replace via a second verified write.
+    --// The backup is removed only after the new file reads back intact, so a
+    --// failed second write can restore the previous contents.
+    local BackupPath = ConfigPath .. ".bak"
+    local HadOriginal = isfile(ConfigPath)
+    local HasBackup = false
+    if HadOriginal then
+        local SuccessBackup, Original = pcall(readfile, ConfigPath)
+        if SuccessBackup and typeof(Original) == "string" then
+            HasBackup = (pcall(writefile, BackupPath, Original))
+        end
+    end
+
+    local SuccessMove = (pcall(writefile, ConfigPath, Verified))
+    local SuccessFinal, FinalData = false, nil
+    if SuccessMove then
+        SuccessFinal, FinalData = pcall(readfile, ConfigPath)
+    end
+
+    if not (SuccessFinal and FinalData == Verified) then
+        --// Put the previous contents back. If even that fails, the backup
+        --// stays on disk: it is the only readable copy left.
+        local Restored = false
+        if HasBackup then
+            local SuccessBackupRead, BackupData = pcall(readfile, BackupPath)
+            if SuccessBackupRead and typeof(BackupData) == "string" then
+                Restored = (pcall(writefile, ConfigPath, BackupData))
+            end
+        end
+
+        pcall(delfile, TempPath)
+
+        if not Restored then
+            if HasBackup then
+                return false, "Failed to finalize config file; previous contents kept in " .. BackupPath
+            end
+
+            return false, "Failed to finalize config file"
+        end
+
+        pcall(delfile, BackupPath)
+        return false, "Failed to finalize config file"
+    end
+
+    pcall(delfile, TempPath)
+    pcall(delfile, BackupPath)
     return true
 end
 
@@ -584,15 +682,26 @@ function SaveManager:LoadJSON(Content: string)
         end
     end
 
-    --// Elements
+    --// Elements. Load synchronously and report per-element failures: when
+    --// this was deferred, LoadJSON had already returned success and errors
+    --// surfaced later with no caller able to see them.
+    local Failed = 0
+
     for _, Option in Decoded.objects do
-        if not Option.type then continue end
+        if typeof(Option) ~= "table" or not Option.type then continue end
         if IgnoreIndexes[Option.idx] then continue end
 
         local Parser = ElementParser[Option.type]
         if not Parser then continue end
 
-        task.defer(Parser.Load, Option.idx, Option)
+        local Success = pcall(Parser.Load, Option.idx, Option)
+        if not Success then
+            Failed += 1
+        end
+    end
+
+    if Failed > 0 then
+        return true, string.format("%d element(s) failed to load", Failed)
     end
 
     return true
@@ -630,6 +739,11 @@ function SaveManager:Delete(ConfigName: string): (boolean | string?)
     if not SuccessDelete then
         return false, "Failed to delete config file: " .. tostring(ErrorMessage)
     end
+
+    --// Sweep staging files a failed save may have left behind, so deleting a
+    --// config also drops its recoverable backup copy.
+    pcall(delfile, ConfigPath .. ".tmp")
+    pcall(delfile, ConfigPath .. ".bak")
 
     if ConfigName == SaveManager.AutoloadConfig then
         SaveManager:DeleteAutoLoadConfig()
@@ -706,7 +820,13 @@ function SaveManager:LoadAutoloadConfig()
         return
     end
 
-    SaveManager.Library:Notify(string.format("Successfully loaded autoload config %q", ConfigName))
+    if LoadErrorMessage then
+        SaveManager.Library:Notify(
+            string.format("Loaded autoload config %q with warnings: %s", ConfigName, LoadErrorMessage)
+        )
+    else
+        SaveManager.Library:Notify(string.format("Successfully loaded autoload config %q", ConfigName))
+    end
 end
 
 function SaveManager:DeleteAutoLoadConfig(): (boolean, string?)
@@ -780,6 +900,11 @@ function SaveManager:BuildConfigSection(Tab: any, IconName: string)
         Name = "Configuration",
         IconName = IconName or "folder-cog",
     })
+
+    --// Building the section is the point where persistence is actually
+    --// requested, so make sure the folder tree exists (loading this module
+    --// no longer creates folders as a side effect).
+    SaveManager:BuildFolderTree()
 
     local ConfigNameInput, ConfigList, ConfigJSONInput, AutoloadConfigLabel
     local function RefreshList()
@@ -888,7 +1013,13 @@ function SaveManager:BuildConfigSection(Tab: any, IconName: string)
                         return
                     end
 
-                    SaveManager.Library:Notify(string.format("Successfully loaded config %q", ConfigName))
+                    if ErrorMessage then
+                        SaveManager.Library:Notify(
+                            string.format("Loaded config %q with warnings: %s", ConfigName, ErrorMessage)
+                        )
+                    else
+                        SaveManager.Library:Notify(string.format("Successfully loaded config %q", ConfigName))
+                    end
                 end
             )
         end
@@ -1050,7 +1181,11 @@ function SaveManager:BuildConfigSection(Tab: any, IconName: string)
                     return
                 end
 
-                SaveManager.Library:Notify("Successfully imported config")
+                if ErrorMessage then
+                    SaveManager.Library:Notify(string.format("Imported config with warnings: %s", ErrorMessage))
+                else
+                    SaveManager.Library:Notify("Successfully imported config")
+                end
             end
         )
     end)
@@ -1082,5 +1217,8 @@ function SaveManager:BuildConfigSection(Tab: any, IconName: string)
     return ConfigurationBox
 end
 
-SaveManager:BuildFolderTree()
+--// Do not touch the filesystem at require time. Executors that gate file
+--// access, or scripts that only vend the module, should not get folders
+--// created as a side effect of loading a library. SetFolder/BuildFolderTree/
+--// CheckFolderTree create them when persistence is actually used.
 return SaveManager

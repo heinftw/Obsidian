@@ -1,5 +1,5 @@
 --!strict
--- Last updated: 25.08.2026
+-- Last updated: 10.12.2026
 -- Luau type definitions for the Obsidian UI Library
 
 --// Helper & Configuration Types
@@ -482,7 +482,6 @@ export type Slider = {
     SetValue: (self: Slider, Value: number | string) -> (),
     SetDisabled: (self: Slider, Disabled: boolean) -> (),
     SetVisible: (self: Slider, Visible: boolean) -> (),
-    SetAllowRightClickInput: (self: Slider, Allow: boolean) -> (),
     SetText: (self: Slider, Text: string) -> (),
     SetPrefix: (self: Slider, Prefix: string) -> (),
     SetSuffix: (self: Slider, Suffix: string) -> (),
@@ -728,6 +727,8 @@ export type Groupbox = BaseGroupbox & {
     RefreshPopOutPlaceholder: (self: Groupbox) -> (),
     SetMaxPopOutHeight: (self: Groupbox, Height: number?) -> (),
     SetPopOutWidth: (self: Groupbox, Width: number?) -> (),
+    MakeBoxPopOut: (self: Groupbox, Options: { [string]: any }) -> (),
+    Destroy: (self: Groupbox) -> (),
 }
 
 export type SubTab = BaseGroupbox & {
@@ -768,6 +769,8 @@ export type Tabbox = {
     RefreshPopOutPlaceholder: (self: Tabbox) -> (),
     SetMaxPopOutHeight: (self: Tabbox, Height: number?) -> (),
     SetPopOutWidth: (self: Tabbox, Width: number?) -> (),
+    MakeBoxPopOut: (self: Tabbox, Options: { [string]: any }) -> (),
+    Destroy: (self: Tabbox) -> (),
 }
 
 export type Tab = {
@@ -825,6 +828,8 @@ export type Tab = {
     SetVisible: (self: Tab, Visible: boolean) -> (),
     SetOrder: (self: Tab, Order: number) -> (),
     SetTooltip: (self: Tab, Text: string?) -> (),
+    RefreshSides: (self: Tab) -> (),
+    PlayTabAnimation: (self: Tab, Showing: boolean, OnComplete: (() -> ())?) -> (),
 }
 
 export type KeyTab = BaseGroupbox & {
@@ -961,7 +966,7 @@ export type Window = {
         }
     ) -> Dialog,
     ChangeTitle: (self: Window, Title: string) -> (),
-    SetBackgroundImage: (self: Window, Image: string) -> (),
+    SetBackgroundImage: (self: Window, Image: string?) -> (),
     SetFooter: (self: Window, Footer: string) -> (),
     SetAlwaysOnTop: (self: Window, Enabled: boolean) -> (),
     SetCornerRadius: (self: Window, Radius: number) -> (),
@@ -1046,9 +1051,15 @@ export type Library = {
     ScalesOffset: { [GuiObject]: { [string]: any } },
     CopiedColor: { Color3 | number }?,
     ImageManager: {
-        AddAsset: (AssetName: string, RobloxAssetId: number, URL: string, ForceRedownload: boolean?) -> nil,
+        AddAsset: (
+            AssetName: string,
+            RobloxAssetId: number,
+            URL: string,
+            ForceRedownload: boolean?
+        ) -> (boolean, string?),
         GetAsset: (AssetName: string) -> string?,
-        DownloadAsset: (AssetName: string, ForceRedownload: boolean?) -> nil,
+        DownloadAsset: (AssetName: string, ForceRedownload: boolean?) -> (boolean, string?),
+        IsSafeAssetName: (AssetName: string) -> boolean,
     },
 
     -- Methods
@@ -1057,7 +1068,6 @@ export type Library = {
     AddToRegistry: (self: Library, Instance: GuiObject, Properties: { [string]: string | () -> Color3 }) -> (),
     RemoveFromRegistry: (self: Library, Instance: GuiObject) -> (),
     UpdateColorsUsingRegistry: (self: Library) -> (),
-    UpdateDPI: (self: Library, Instance: GuiObject, Properties: { [string]: any }) -> (),
     SetDPIScale: (self: Library, DPIScale: number) -> (),
     GiveSignal: (self: Library, Connection: RBXScriptConnection) -> RBXScriptConnection,
     GetIcon: (self: Library, IconName: string) -> Icon?,
@@ -1070,12 +1080,13 @@ export type Library = {
     ) -> (),
     Validate: (self: Library, Table: { [string]: any }, Template: { [string]: any }) -> { [string]: any },
     Cursor: {
-        ChangeCrossColor: (self: Library, Color: Color3) -> (),
-        ResetCross: (self: Library) -> (),
-        ChangeIcon: (self: Library, ImageId: string) -> (),
-        ChangeIconColor: (self: Library, Color: Color3) -> (),
-        ChangeIconSize: (self: Library, Size: UDim2) -> (),
-        ResetIcon: (self: Library) -> (),
+        ChangeCrossColor: (self: Library.Cursor, Color: Color3) -> (),
+        ResetCross: (self: Library.Cursor) -> (),
+        ChangeIcon: (self: Library.Cursor, ImageId: string) -> (),
+        ChangeIconColor: (self: Library.Cursor, Color: Color3) -> (),
+        ChangeIconSize: (self: Library.Cursor, Size: UDim2) -> (),
+        ResetIcon: (self: Library.Cursor) -> (),
+        ResetCursor: (self: Library.Cursor) -> (),
     },
     ChangeCursorCrossColor: (self: Library, Color: Color3) -> (),
     ResetCursorCross: (self: Library) -> (),
@@ -1160,7 +1171,7 @@ export type Library = {
     Unload: (self: Library) -> (),
     SetIconModule: (self: Library, module: any) -> (),
     SetFont: (self: Library, FontFace: Font | Enum.Font) -> (),
-    SetNotifySide: (self: Library, Side: "Left" | "Right") -> (),
+    SetNotifySide: (self: Library, Side: "Left" | "Right") -> boolean,
     UpdateNotificationPositions: (self: Library, Snap: boolean?) -> (),
     Notify: (
         self: Library,
@@ -1241,6 +1252,9 @@ export type Library = {
         }
     ) -> Window,
     Toggle: (self: Library, Value: boolean?) -> (),
+    UpdateAddons: (self: Library, Parent: any) -> (),
+    PlayTabAnimation: (self: Library, Tab: Tab, Showing: boolean, OnComplete: (() -> ())?) -> (),
+    MakeBoxPopOut: (self: Library, Box: any, Options: { [string]: any }) -> (),
 }
 
 return nil

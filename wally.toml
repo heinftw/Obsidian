@@ -1,7 +1,15 @@
 [package]
 name = "deividcomsono/obsidian"
-version = "26.8.0"
+description = "Obsidian UI Library: a feature-complete Roblox script UI with themes, configs and an addon system"
+version = "26.12.0"
+license = "MIT"
+authors = ["deividcomsono"]
+repository = "https://github.com/deividcomsono/Obsidian"
+homepage = "https://docs.mspaint.cc/obsidian"
 registry = "https://github.com/UpliftGames/wally-index"
+# The library reads LocalPlayer, CoreGui and executor globals, so it is a
+# client-only package despite Wally only offering "shared"/"server".
 realm = "shared"
+include = ["Library.lua", "Library.d.luau", "init.luau", "addons", "assets"]
 
 [dependencies]

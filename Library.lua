@@ -40,6 +40,7 @@ if type(Track) ~= "table" then
         hooks = {},
         owners = WeakMap(),
         pending = {},
+        pendingRefs = WeakMap(),
         pn = 0,
         trackers = {},
     }
@@ -58,10 +59,20 @@ local function PushPending(Kind, Obj, Ref)
     Track.pending[Slot] = { Kind, Obj, Ref }
 end
 
+--// Threads created outside library code are recorded together with the
+--// coroutine that created them (Ref). Later, if that creator is claimed by a
+--// tracker, the thread is adopted too. This is what lets the resume hook tell
+--// "a thread we created" apart from "an unrelated thread we happened to
+--// resume", which must never be claimed.
 local function RecordThread(Owner, Thread, Co)
     if Owner then
         Owner.threads[Thread] = true
+        if Track.pendingRefs then
+            Track.pendingRefs[Thread] = nil
+        end
     elseif type(Thread) == "thread" then
+        Track.pendingRefs = Track.pendingRefs or WeakMap()
+        Track.pendingRefs[Thread] = Co
         PushPending("thread", Thread, Co)
     end
 end
@@ -94,6 +105,9 @@ local function Claim(Owner)
                     if not Track.owners[Entry[2]] then
                         Track.owners[Entry[2]] = Owner
                         Owner.threads[Entry[2]] = true
+                        if Track.pendingRefs then
+                            Track.pendingRefs[Entry[2]] = nil
+                        end
                         Moved = true
                     end
                 elseif Entry[1] == "conn" then
@@ -212,14 +226,25 @@ local function Install()
         end
     end)
 
+    --// Adoption requires that the thread was created by the resuming
+    --// coroutine (or by a coroutine this tracker already owns). Inheriting the
+    --// resumer's owner used to steal unrelated threads that merely happened
+    --// to be resumed from a callback, so unloading this instance cancelled
+    --// other scripts' work.
     HookFn(coroutine.resume, function(CallPrev)
         return function(Thread, ...)
             local Co = coroutine.running()
             local Owner = Track.owners[Co]
-            if Owner and type(Thread) == "thread" and not Track.owners[Thread] then
-                Track.owners[Thread] = Owner
-                Owner.threads[Thread] = true
+
+            if Owner and type(Thread) == "thread" and not Track.owners[Thread] and Track.pendingRefs then
+                local Creator = Track.pendingRefs[Thread]
+                if Creator ~= nil and (Creator == Co or Track.owners[Creator] == Owner) then
+                    Track.owners[Thread] = Owner
+                    Owner.threads[Thread] = true
+                    Track.pendingRefs[Thread] = nil
+                end
             end
+
             return CallPrev(Thread, ...)
         end
     end)
@@ -282,7 +307,10 @@ local Toggles = {}
 local Options = {}
 local Tooltips = {}
 
-local BaseURL = "https://raw.githubusercontent.com/deividcomsono/Obsidian/refs/heads/main/"
+--// Pin the asset source to the reviewed revision. Tracking a moving branch
+--// meant every execution could download different bytes and write them to
+--// disk (`writefile`) with no integrity check.
+local BaseURL = "https://raw.githubusercontent.com/deividcomsono/Obsidian/a5835067114abfef44020324803e359e672bc4c7/"
 local CustomImageManager = {}
 local CustomImageManagerAssets = {
     TransparencyTexture = {
@@ -341,17 +369,45 @@ do
         return TraversedPath
     end
 
+    --// Asset names and URLs come from user/theme/config data. Reject names
+    --// that could escape the cache folder (`..`, separators) and non-http
+    --// URLs so writefile always targets an expected path.
+    local function IsSafeAssetName(AssetName): boolean
+        if typeof(AssetName) ~= "string" or AssetName == "" or #AssetName > 200 then
+            return false
+        end
+
+        if AssetName:find("[/\\%z]") or AssetName:find("%.%.") or AssetName:match("^%s*$") then
+            return false
+        end
+
+        return true
+    end
+
+    local function IsSafeAssetURL(URL): boolean
+        return typeof(URL) == "string" and (URL:match("^https://") ~= nil or URL:match("^http://") ~= nil)
+    end
+
+    function CustomImageManager.IsSafeAssetName(AssetName): boolean
+        return IsSafeAssetName(AssetName)
+    end
+
     function CustomImageManager.AddAsset(
         AssetName: string,
         RobloxAssetId: number,
         URL: string,
         ForceRedownload: boolean?
     )
+        if not IsSafeAssetName(AssetName) then
+            return false, "invalid asset name"
+        end
+
         if CustomImageManagerAssets[AssetName] ~= nil then
             error(string.format("Asset %q already exists", AssetName))
         end
 
         assert(typeof(RobloxAssetId) == "number", "RobloxAssetId must be a number")
+        assert(IsSafeAssetURL(URL), "URL must be an http(s) URL")
 
         CustomImageManagerAssets[AssetName] = {
             RobloxId = RobloxAssetId,
@@ -374,7 +430,10 @@ do
             return AssetData.Id
         end
 
-        local AssetID = string.format("rbxassetid://%s", AssetData.RobloxId)
+        --// Custom URL assets use RobloxId = 0; falling back to
+        --// "rbxassetid://0" would render as a broken image, so return nil
+        --// and let callers clear the property instead.
+        local AssetID = AssetData.RobloxId ~= 0 and string.format("rbxassetid://%s", AssetData.RobloxId) or nil
 
         if getcustomasset then
             local Success, NewID = pcall(getcustomasset, AssetData.Path)
@@ -394,6 +453,9 @@ do
         end
 
         local AssetData = CustomImageManagerAssets[AssetName]
+        if not AssetData or not IsSafeAssetName(AssetName) or not IsSafeAssetURL(AssetData.URL) then
+            return false, "invalid asset"
+        end
 
         RecursiveCreatePath(AssetData.Path, true)
 
@@ -404,6 +466,11 @@ do
         local success, errorMessage = pcall(function()
             writefile(AssetData.Path, game:HttpGet(AssetData.URL))
         end)
+
+        --// A forced re-download replaces the file on disk; any cached
+        --// getcustomasset handle now points at stale content and must be
+        --// resolved again on the next GetAsset call.
+        AssetData.Id = nil
 
         return success, errorMessage
     end
@@ -922,21 +989,41 @@ end
 --// Basic Functions \\--
 local function WaitForEvent(Event, Timeout, Condition)
     local Bindable = Instance.new("BindableEvent")
+    local Finished = false
+
     local Connection = Event:Once(function(...)
-        if not Condition or typeof(Condition) == "function" and Condition(...) then
-            Bindable:Fire(true)
-        else
-            Bindable:Fire(false)
+        if Finished then
+            return
         end
+
+        Finished = true
+        local Success, Result = pcall(Condition or function() return true end, ...)
+        Bindable:Fire(Success and Result ~= false)
     end)
-    task.delay(Timeout, function()
+
+    --// The timeout task used to outlive a satisfied wait: it only tried to
+    --// disconnect an already-used Once connection, keeping the Bindable
+    --// (and the closure) alive for up to Timeout seconds per call.
+    local TimeoutThread
+    TimeoutThread = task.delay(Timeout, function()
+        if Finished then
+            return
+        end
+
+        Finished = true
         Connection:Disconnect()
         Bindable:Fire(false)
     end)
 
     local Result = Bindable.Event:Wait()
-    Bindable:Destroy()
 
+    if not Finished then
+        Finished = true
+        Connection:Disconnect()
+        pcall(task.cancel, TimeoutThread)
+    end
+
+    Bindable:Destroy()
     return Result
 end
 
@@ -988,6 +1075,25 @@ local function IsSequentialArray(Table: { [any]: any })
     return true
 end
 
+--// Every tween handed out by the library is recorded here. Tweens run on
+--// their own and keep animating destroyed instances, so Unload has to cancel
+--// them explicitly; several UI tweens repeat forever (RepeatCount = -1).
+local ActiveTweens = setmetatable({}, { __mode = "k" })
+
+local function TrackTween(Tween: TweenBase)
+    if Tween then
+        ActiveTweens[Tween] = true
+
+        --// Drop the record once it stops so the table cannot grow with every
+        --// hover/animation for the whole session.
+        if not Tween.Completed:Once(function() ActiveTweens[Tween] = nil end) then
+            ActiveTweens[Tween] = true
+        end
+    end
+
+    return Tween
+end
+
 local function StopTween(Tween: TweenBase, Destroy: boolean?)
     if not Tween then
         return
@@ -996,6 +1102,8 @@ local function StopTween(Tween: TweenBase, Destroy: boolean?)
     if Tween.PlaybackState == Enum.PlaybackState.Playing then
         Tween:Cancel()
     end
+
+    ActiveTweens[Tween] = nil
 
     if Destroy == true then
         pcall(Tween.Destroy, Tween)
@@ -1690,6 +1798,14 @@ function Library:UpdateColorsUsingRegistry()
 end
 
 function Library:SetDPIScale(DPIScale: number)
+    --// Zero/negative/non-finite scales collapsed every UIScale and MinSize.
+    DPIScale = tonumber(DPIScale)
+    if not DPIScale or DPIScale ~= DPIScale or DPIScale == math.huge or DPIScale == -math.huge then
+        return
+    end
+
+    DPIScale = math.clamp(DPIScale, 10, 1000)
+
     Library.DPIScale = DPIScale / 100
     Library.MinSize = Library.OriginalMinSize * Library.DPIScale
 
@@ -1712,6 +1828,13 @@ end
 function Library:GiveSignal(Connection: RBXScriptConnection | RBXScriptSignal)
     local ConnectionType = typeof(Connection)
     if Connection and (ConnectionType == "RBXScriptConnection" or ConnectionType == "RBXScriptSignal") then
+        --// After unload nothing will ever disconnect these again, so refuse to
+        --// accumulate them and disconnect immediately instead of leaking.
+        if Library.Unloaded then
+            pcall(Connection.Disconnect, Connection)
+            return Connection
+        end
+
         table.insert(Library.Signals, Connection)
     end
 
@@ -1833,7 +1956,10 @@ end
 
 function Library:Validate(Table: { [string]: any }, Template: { [string]: any }): { [string]: any }
     if typeof(Table) ~= "table" then
-        return Template
+        --// Never hand the template itself to callers: create/validate code
+        --// mutates the returned table, and the template is shared by every
+        --// future window/element of the same kind.
+        return Library:Validate({}, Template)
     end
 
     for k, v in Template do
@@ -1963,6 +2089,21 @@ local ScreenGui = New("ScreenGui", {
 })
 ParentUI(ScreenGui)
 Library.ScreenGui = ScreenGui
+
+--// If the main GUI disappears for any reason (another script, an executor
+--// reload, manual Destroy), finish the unload instead of leaving live
+--// timers/hooks that reference a dead GUI tree.
+ScreenGui.Destroying:Connect(function()
+    if Library.Unloaded then
+        return
+    end
+
+    task.defer(function()
+        if not Library.Unloaded then
+            Library:Unload()
+        end
+    end)
+end)
 
 ScreenGui.DescendantRemoving:Connect(function(Instance)
     task.defer(function()
@@ -2117,13 +2258,19 @@ function Library:SetIconModule(module: IconModule)
     CloseIcon = Library:GetIcon("x")
 end
 
+--// Pinned revision of the icon module. `mstudio45/lucide-roblox-direct` no
+--// longer resolves (HTTP 404), and executing a `main` branch URL through
+--// loadstring at startup was both a supply-chain risk and a hard startup
+--// dependency. A missing module is harmless: icons fall back to text assets.
 local OnlineFetchIcons, OnlineIcons = pcall(function()
     return (loadstring(
-        game:HttpGet("https://raw.githubusercontent.com/mstudio45/lucide-roblox-direct/refs/heads/main/source.lua")
+        game:HttpGet("https://raw.githubusercontent.com/notpoiu/lucide-roblox-direct/04f2bbae632268b1c165b4e477340b1566606958/source.lua")
     ) :: () -> IconModule)()
 end)
 if OnlineFetchIcons and OnlineIcons then
     Library:SetIconModule(OnlineIcons)
+else
+    warn("Obsidian: icon module unavailable, using fallback icons")
 end
 
 --// Lib Functions \\--
@@ -2813,9 +2960,9 @@ function Library:PlayTabAnimation(Tab, Showing: boolean, OnComplete: (() -> ())?
         TabContainer.Position = StartPosition
         TabContainer.Visible = true
 
-        local Tween = TweenService:Create(TabContainer, TweenInfo, {
+        local Tween = TrackTween(TweenService:Create(TabContainer, TweenInfo, {
             Position = UDim2.fromScale(0, 0)
-        })
+        }))
 
         ActiveTabTweens[TabContainer] = Tween
         Tween:Play()
@@ -3996,7 +4143,7 @@ function Library:AddContextMenu(
             Menu.Size = UDim2.new(OpenSize.X.Scale, OpenSize.X.Offset, 0, 0)
             Menu.Visible = true
 
-            local Tween = TweenService:Create(Menu, TweenInfo, { Size = OpenSize })
+            local Tween = TrackTween(TweenService:Create(Menu, TweenInfo, { Size = OpenSize }))
             Table.OpenCloseTween = Tween
 
             local Connection; Connection = Library:GiveSignal(Tween.Completed:Once(function()
@@ -4082,7 +4229,7 @@ function Library:AddContextMenu(
             local CurrentSize = Menu.Size
             local CollapsedSize = UDim2.new(CurrentSize.X.Scale, CurrentSize.X.Offset, 0, 0)
 
-            local Tween = TweenService:Create(Menu, TweenInfo, { Size = CollapsedSize })
+            local Tween = TrackTween(TweenService:Create(Menu, TweenInfo, { Size = CollapsedSize }))
             Table.OpenCloseTween = Tween
 
             local Connection; Connection = Library:GiveSignal(Tween.Completed:Once(function(PlaybackState)
@@ -4337,7 +4484,9 @@ function Library:AddTooltip(InfoStr: string, DisabledInfoStr: string, HoverInsta
         end
     end
 
-    table.insert(Tooltips, TooltipLabel)
+    --// Track the tooltip object, not its shared label. The label's signals
+    --// are owned by TooltipTable and only TooltipTable:Destroy disconnects them.
+    table.insert(Tooltips, TooltipTable)
     return TooltipTable
 end
 
@@ -4642,15 +4791,15 @@ do
         local function TweenPickerTextTransparency(Transparency: number)
             StopTween(PickerHoverTween)
 
-            PickerHoverTween = TweenService:Create(Picker, Library.TweenInfo, {
+            PickerHoverTween = TrackTween(TweenService:Create(Picker, Library.TweenInfo, {
                 TextTransparency = Transparency,
-            })
+            }))
             PickerHoverTween:Play()
 
             if SlidingLabel then
-                TweenService:Create(SlidingLabel, Library.TweenInfo, {
+                TrackTween(TweenService:Create(SlidingLabel, Library.TweenInfo, {
                     TextTransparency = Transparency,
-                }):Play()
+                })):Play()
             end
         end
 
@@ -4915,10 +5064,10 @@ do
                     return
                 end
 
-                TweenService:Create(Button, Library.TweenInfo, {
+                TrackTween(TweenService:Create(Button, Library.TweenInfo, {
                     BackgroundTransparency = 0.7,
                     TextTransparency = 0.1,
-                }):Play()
+                })):Play()
             end))
 
             table.insert(KeyPicker.Connections, Button.MouseLeave:Connect(function()
@@ -4926,10 +5075,10 @@ do
                     return
                 end
 
-                TweenService:Create(Button, Library.TweenInfo, {
+                TrackTween(TweenService:Create(Button, Library.TweenInfo, {
                     BackgroundTransparency = 1,
                     TextTransparency = 0.5,
-                }):Play()
+                })):Play()
             end))
 
             if KeyPicker.Mode == Mode then
@@ -5009,13 +5158,13 @@ do
                                 Enum.EasingDirection.InOut
                             )
 
-                            SlideForwardTween = TweenService:Create(SlidingLabel, TweenInfo, {
+                            SlideForwardTween = TrackTween(TweenService:Create(SlidingLabel, TweenInfo, {
                                 Position = UDim2.fromOffset(-OverflowDistance, 0),
-                            })
+                            }))
 
-                            SlideBackTween = TweenService:Create(SlidingLabel, TweenInfo, {
+                            SlideBackTween = TrackTween(TweenService:Create(SlidingLabel, TweenInfo, {
                                 Position = UDim2.fromOffset(4.5, 0),
-                            })
+                            }))
 
                             SlideForwardTween:Play()
 
@@ -5394,9 +5543,13 @@ do
 
             repeat
                 task.wait()
-            until not IsInputDown(CurrentInput) or UserInputService:GetFocusedTextBox()
+            until not IsInputDown(CurrentInput) or UserInputService:GetFocusedTextBox() or Library.Unloaded
 
             SetPickingState(false)
+
+            if Library.Unloaded then
+                return
+            end
         end))
 
         table.insert(KeyPicker.Connections, Picker.MouseButton2Click:Connect(function()
@@ -6038,15 +6191,15 @@ do
                 end))
 
                 table.insert(ColorPicker.Connections, Button.MouseEnter:Connect(function()
-                    TweenService:Create(Button, Library.TweenInfo, {
+                    TrackTween(TweenService:Create(Button, Library.TweenInfo, {
                         BackgroundTransparency = 0.7,
-                    }):Play()
+                    })):Play()
                 end))
 
                 table.insert(ColorPicker.Connections, Button.MouseLeave:Connect(function()
-                    TweenService:Create(Button, Library.TweenInfo, {
+                    TrackTween(TweenService:Create(Button, Library.TweenInfo, {
                         BackgroundTransparency = 1,
-                    }):Play()
+                    })):Play()
                 end))
             end
 
@@ -6135,27 +6288,27 @@ do
         local PasteColorResetId = 0
 
         table.insert(ColorPicker.Connections, CopyColorButton.MouseEnter:Connect(function()
-            TweenService:Create(CopyColorButton, Library.TweenInfo, {
+            TrackTween(TweenService:Create(CopyColorButton, Library.TweenInfo, {
                 BackgroundColor3 = Library:GetBetterColor(Library.Scheme.MainColor, 10),
-            }):Play()
+            })):Play()
         end))
 
         table.insert(ColorPicker.Connections, CopyColorButton.MouseLeave:Connect(function()
-            TweenService:Create(CopyColorButton, Library.TweenInfo, {
+            TrackTween(TweenService:Create(CopyColorButton, Library.TweenInfo, {
                 BackgroundColor3 = Library.Scheme.MainColor,
-            }):Play()
+            })):Play()
         end))
 
         table.insert(ColorPicker.Connections, PasteColorButton.MouseEnter:Connect(function()
-            TweenService:Create(PasteColorButton, Library.TweenInfo, {
+            TrackTween(TweenService:Create(PasteColorButton, Library.TweenInfo, {
                 BackgroundColor3 = Library:GetBetterColor(Library.Scheme.MainColor, 10),
-            }):Play()
+            })):Play()
         end))
 
         table.insert(ColorPicker.Connections, PasteColorButton.MouseLeave:Connect(function()
-            TweenService:Create(PasteColorButton, Library.TweenInfo, {
+            TrackTween(TweenService:Create(PasteColorButton, Library.TweenInfo, {
                 BackgroundColor3 = Library.Scheme.MainColor,
-            }):Play()
+            })):Play()
         end))
 
         table.insert(ColorPicker.Connections, CopyColorButton.MouseButton1Click:Connect(function()
@@ -6401,16 +6554,16 @@ do
 
             table.insert(ColorPicker.Connections, TextBoxInstance.Focused:Connect(function()
                 Library.Registry[Stroke].Color = "AccentColor"
-                TweenService:Create(Stroke, Library.TweenInfo, {
+                TrackTween(TweenService:Create(Stroke, Library.TweenInfo, {
                     Color = Library.Scheme.AccentColor,
-                }):Play()
+                })):Play()
             end))
 
             table.insert(ColorPicker.Connections, TextBoxInstance.FocusLost:Connect(function()
                 Library.Registry[Stroke].Color = "OutlineColor"
-                TweenService:Create(Stroke, Library.TweenInfo, {
+                TrackTween(TweenService:Create(Stroke, Library.TweenInfo, {
                     Color = Library.Scheme.OutlineColor,
-                }):Play()
+                })):Play()
             end))
         end
 
@@ -6465,10 +6618,10 @@ do
         return self
     end
 
+    --// Method calls on a table go through __index. __namecall only applies
+    --// to userdata, so the previous definition was unreachable -- and would
+    --// have dropped `self` if it ever had run.
     BaseAddons.__index = Funcs
-    BaseAddons.__namecall = function(_, Key, ...)
-        return Funcs[Key](...)
-    end
 end
 
 local BaseGroupbox = {}
@@ -6959,15 +7112,15 @@ do
                     return
                 end
 
-                Button.Tween = TweenService:Create(Button.Label, Library.TweenInfo, {
+                Button.Tween = TrackTween(TweenService:Create(Button.Label, Library.TweenInfo, {
                     TextTransparency = 0,
-                })
+                }))
                 Button.Tween:Play()
 
                 if Button.IconImage and Button.IconImage.Visible then
-                    TweenService:Create(Button.IconImage, Library.TweenInfo, {
+                    TrackTween(TweenService:Create(Button.IconImage, Library.TweenInfo, {
                         ImageTransparency = 0,
-                    }):Play()
+                    })):Play()
                 end
             end))
             table.insert(Button.Connections, Button.Base.MouseLeave:Connect(function()
@@ -6975,15 +7128,15 @@ do
                     return
                 end
 
-                Button.Tween = TweenService:Create(Button.Label, Library.TweenInfo, {
+                Button.Tween = TrackTween(TweenService:Create(Button.Label, Library.TweenInfo, {
                     TextTransparency = 0.4,
-                })
+                }))
                 Button.Tween:Play()
 
                 if Button.IconImage and Button.IconImage.Visible then
-                    TweenService:Create(Button.IconImage, Library.TweenInfo, {
+                    TrackTween(TweenService:Create(Button.IconImage, Library.TweenInfo, {
                         ImageTransparency = 0.4,
-                    }):Play()
+                    })):Play()
                 end
             end))
 
@@ -7390,12 +7543,12 @@ do
                 return
             end
 
-            TweenService:Create(Label, Library.TweenInfo, {
+            TrackTween(TweenService:Create(Label, Library.TweenInfo, {
                 TextTransparency = Toggle.Value and 0 or 0.4,
-            }):Play()
-            TweenService:Create(CheckImage, Library.TweenInfo, {
+            })):Play()
+            TrackTween(TweenService:Create(CheckImage, Library.TweenInfo, {
                 ImageTransparency = Toggle.Value and 0 or 1,
-            }):Play()
+            })):Play()
 
             Checkbox.BackgroundColor3 = Library.Scheme.MainColor
             Library.Registry[Checkbox].BackgroundColor3 = "MainColor"
@@ -7663,13 +7816,13 @@ do
                 return
             end
 
-            TweenService:Create(Label, Library.TweenInfo, {
+            TrackTween(TweenService:Create(Label, Library.TweenInfo, {
                 TextTransparency = Toggle.Value and 0 or 0.4,
-            }):Play()
-            TweenService:Create(Ball, Library.TweenInfo, {
+            })):Play()
+            TrackTween(TweenService:Create(Ball, Library.TweenInfo, {
                 AnchorPoint = Vector2.new(Offset, 0),
                 Position = UDim2.fromScale(Offset, 0),
-            }):Play()
+            })):Play()
 
             Ball.BackgroundColor3 = Library.Scheme.FontColor
             Library.Registry[Ball].BackgroundColor3 = "FontColor"
@@ -7994,9 +8147,9 @@ do
             end
 
             Library.Registry[BoxStroke].Color = "AccentColor"
-            TweenService:Create(BoxStroke, Library.TweenInfo, {
+            TrackTween(TweenService:Create(BoxStroke, Library.TweenInfo, {
                 Color = Library.Scheme.AccentColor,
-            }):Play()
+            })):Play()
         end))
 
         table.insert(Input.Connections, Box.FocusLost:Connect(function()
@@ -8005,9 +8158,9 @@ do
             end
 
             Library.Registry[BoxStroke].Color = "OutlineColor"
-            TweenService:Create(BoxStroke, Library.TweenInfo, {
+            TrackTween(TweenService:Create(BoxStroke, Library.TweenInfo, {
                 Color = Library.Scheme.OutlineColor,
-            }):Play()
+            })):Play()
         end))
 
         if typeof(Input.Tooltip) == "string" or typeof(Input.DisabledTooltip) == "string" then
@@ -8377,9 +8530,9 @@ do
                 end
 
                 Library.Registry[InputTextBoxStroke].Color = "AccentColor"
-                TweenService:Create(InputTextBoxStroke, Library.TweenInfo, {
+                TrackTween(TweenService:Create(InputTextBoxStroke, Library.TweenInfo, {
                     Color = Library.Scheme.AccentColor,
-                }):Play()
+                })):Play()
             end))
 
             table.insert(Slider.Connections, InputTextBox.FocusLost:Connect(function()
@@ -8388,9 +8541,9 @@ do
                 end
 
                 Library.Registry[InputTextBoxStroke].Color = "DarkColor"
-                TweenService:Create(InputTextBoxStroke, Library.TweenInfo, {
+                TrackTween(TweenService:Create(InputTextBoxStroke, Library.TweenInfo, {
                     Color = Library.Scheme.DarkColor,
-                }):Play()
+                })):Play()
             end))
         end
 
@@ -8656,16 +8809,16 @@ do
 
             table.insert(Dropdown.Connections, SearchBox.Focused:Connect(function()
                 Library.Registry[DisplayStroke].Color = "AccentColor"
-                TweenService:Create(DisplayStroke, Library.TweenInfo, {
+                TrackTween(TweenService:Create(DisplayStroke, Library.TweenInfo, {
                     Color = Library.Scheme.AccentColor,
-                }):Play()
+                })):Play()
             end))
 
             table.insert(Dropdown.Connections, SearchBox.FocusLost:Connect(function()
                 Library.Registry[DisplayStroke].Color = "OutlineColor"
-                TweenService:Create(DisplayStroke, Library.TweenInfo, {
+                TrackTween(TweenService:Create(DisplayStroke, Library.TweenInfo, {
                     Color = Library.Scheme.OutlineColor,
-                }):Play()
+                })):Play()
             end))
         end
 
@@ -9207,17 +9360,17 @@ do
                     return
                 end
 
-                TweenService:Create(Container, Library.TweenInfo, {
+                TrackTween(TweenService:Create(Container, Library.TweenInfo, {
                     BackgroundTransparency = 0.85,
-                }):Play()
-                TweenService:Create(Button, Library.TweenInfo, {
+                })):Play()
+                TrackTween(TweenService:Create(Button, Library.TweenInfo, {
                     TextTransparency = 0.25,
-                }):Play()
+                })):Play()
 
                 if Image then
-                    TweenService:Create(Image, Library.TweenInfo, {
+                    TrackTween(TweenService:Create(Image, Library.TweenInfo, {
                         ImageTransparency = 0.25,
-                    }):Play()
+                    })):Play()
                 end
             end))
 
@@ -9231,17 +9384,17 @@ do
                     return
                 end
 
-                TweenService:Create(Container, Library.TweenInfo, {
+                TrackTween(TweenService:Create(Container, Library.TweenInfo, {
                     BackgroundTransparency = 1,
-                }):Play()
-                TweenService:Create(Button, Library.TweenInfo, {
+                })):Play()
+                TrackTween(TweenService:Create(Button, Library.TweenInfo, {
                     TextTransparency = 0.5,
-                }):Play()
+                })):Play()
 
                 if Image then
-                    TweenService:Create(Image, Library.TweenInfo, {
+                    TrackTween(TweenService:Create(Image, Library.TweenInfo, {
                         ImageTransparency = 0.5,
-                    }):Play()
+                    })):Play()
                 end
             end))
 
@@ -10641,10 +10794,8 @@ do
         return DepGroupbox
     end
 
+    --// See BaseAddons above: __namecall is never consulted for tables.
     BaseGroupbox.__index = Funcs
-    BaseGroupbox.__namecall = function(_, Key, ...)
-        return Funcs[Key](...)
-    end
 end
 
 function Library:SetFont(FontFace)
@@ -10682,9 +10833,9 @@ function Library:UpdateNotificationPositions(Snap: boolean?)
             Data.PositionInitialized = true
 
         elseif FakeBackground.Position ~= Target then
-            TweenService:Create(FakeBackground, Library.NotifyTweenInfo, {
+            TrackTween(TweenService:Create(FakeBackground, Library.NotifyTweenInfo, {
                 Position = Target,
-            }):Play()
+            })):Play()
         end
 
         RunningY = RunningY + FakeBackground.AbsoluteSize.Y / Library.DPIScale + 8
@@ -10692,9 +10843,18 @@ function Library:UpdateNotificationPositions(Snap: boolean?)
 end
 
 function Library:SetNotifySide(Side: string)
-    Library.NotifySide = Side
+    --// Accept the documented short names case-insensitively and reject
+    --// unknown values instead of silently anchoring to an arbitrary side.
+    local Normalized = typeof(Side) == "string" and string.lower(Side) or nil
+    local IsLeft = Normalized == "left" or Normalized == "topleft"
+    local IsRight = Normalized == "right" or Normalized == "topright"
 
-    local IsLeft = Side:lower() == "left"
+    if not (IsLeft or IsRight) then
+        return false
+    end
+
+    Library.NotifySide = IsLeft and "Left" or "Right"
+
     if IsLeft then
         NotificationArea.AnchorPoint = Vector2.new(0, 0)
         NotificationArea.Position = UDim2.fromOffset(6, 6)
@@ -10711,17 +10871,27 @@ function Library:SetNotifySide(Side: string)
     if Library.UpdateNotificationPositions then
         Library:UpdateNotificationPositions(true)
     end
+
+    return true
 end
 
 function Library:Notify(...)
+    --// After Unload the notification GUI is gone; a late Notify from a
+    --// still-running callback would otherwise error on destroyed instances.
+    if Library.Unloaded then
+        return nil
+    end
+
     local Data = {}
     local Info = select(1, ...)
 
     if typeof(Info) == "table" then
-        Data.Title = tostring(Info.Title)
+        --// Only stringify fields that were actually provided, otherwise
+        --// nil becomes the truthy string "nil" and later checks never fail.
+        Data.Title = if Info.Title ~= nil then tostring(Info.Title) else nil
         Data.TitleColor = Info.TitleColor
 
-        Data.Description = tostring(Info.Description)
+        Data.Description = if Info.Description ~= nil then tostring(Info.Description) else nil
         Data.DescriptionColor = Info.DescriptionColor
 
         Data.Time = Info.Time or 5
@@ -10735,6 +10905,13 @@ function Library:Notify(...)
         Data.Icon = Info.Icon
         Data.BigIcon = Info.BigIcon
         Data.IconColor = Info.IconColor
+
+        --// An empty table notification is a programming error; make it
+        --// visible instead of creating an invisible notification.
+        if not (Data.Title or Data.Description) then
+            warn("Obsidian: Notify called with neither Title nor Description")
+            return nil
+        end
 
         Data.Volume = tonumber(Info.Volume) or 3
     else
@@ -10817,14 +10994,14 @@ function Library:Notify(...)
         })
 
         CloseButton.MouseEnter:Connect(function()
-            TweenService:Create(CloseButton, Library.TweenInfo, {
+            TrackTween(TweenService:Create(CloseButton, Library.TweenInfo, {
                 ImageTransparency = 0,
-            }):Play()
+            })):Play()
         end)
         CloseButton.MouseLeave:Connect(function()
-            TweenService:Create(CloseButton, Library.TweenInfo, {
+            TrackTween(TweenService:Create(CloseButton, Library.TweenInfo, {
                 ImageTransparency = 0.5,
-            }):Play()
+            })):Play()
         end)
         CloseButton.MouseButton1Click:Connect(function()
             Data:Destroy("user")
@@ -10998,9 +11175,12 @@ function Library:Notify(...)
     end
 
     function Data:ChangeStep(NewStep)
-        if TimerFill and Data.Steps then
-            NewStep = math.clamp(NewStep or 0, 0, Data.Steps)
-            TimerFill.Size = UDim2.fromScale(NewStep / Data.Steps, 1)
+        --// Steps can be nil/0 on notifications created without a progress
+        --// bar; dividing by it produced inf/NaN sizes.
+        local Steps = tonumber(Data.Steps)
+        if TimerFill and Steps and Steps > 0 then
+            NewStep = math.clamp(tonumber(NewStep) or 0, 0, Steps)
+            TimerFill.Size = UDim2.fromScale(NewStep / Steps, 1)
         end
     end
 
@@ -11031,6 +11211,13 @@ function Library:Notify(...)
             end
         end
 
+        --// A notification may be destroyed as part of Unload, after the
+        --// notification area (and its holders) are gone. Stop here instead of
+        --// reparenting/tweening destroyed instances.
+        if Library.Unloaded or not Holder or not Holder.Parent then
+            return
+        end
+
         Library:UpdateNotificationPositions()
 
         TweenService
@@ -11041,7 +11228,9 @@ function Library:Notify(...)
 
         task.delay(Library.NotifyTweenInfo.Time, function()
             Library.Notifications[FakeBackground] = nil
-            FakeBackground:Destroy()
+            if FakeBackground and not Library.Unloaded then
+                FakeBackground:Destroy()
+            end
         end)
     end
 
@@ -11090,9 +11279,9 @@ function Library:Notify(...)
     Data:Resize()
 
     FakeBackground.Visible = true
-    TweenService:Create(Holder, Library.NotifyTweenInfo, {
+    TrackTween(TweenService:Create(Holder, Library.NotifyTweenInfo, {
         Position = UDim2.fromOffset(0, 0),
-    }):Play()
+    })):Play()
 
     task.defer(function()
         if not Data.Destroyed then
@@ -11104,9 +11293,12 @@ function Library:Notify(...)
         if Data.Persist then
             return
         elseif typeof(Data.Time) == "Instance" then
+            --// Exit when the holder is unloaded too: previously this loop only
+            --// watched the timer instance, so unloading left it spinning
+            --// task.wait() once per frame for the rest of the session.
             repeat
                 task.wait()
-            until DeletedInstance or Data.Destroyed
+            until DeletedInstance or Data.Destroyed or Library.Unloaded
         else
             TweenService
                 :Create(TimerFill, TweenInfo.new(Data.Time, Enum.EasingStyle.Linear, Enum.EasingDirection.InOut), {
@@ -11123,6 +11315,16 @@ function Library:Notify(...)
 end
 
 function Library:CreateWindow(WindowInfo)
+    --// One window per library instance: a second call used to create a
+    --// second GUI and silently reassign Library.Window/ScreenGui.
+    if Library.Window or Library.WindowContainer then
+        error("Obsidian: a window already exists for this library instance", 2)
+    end
+
+    if Library.Unloaded then
+        error("Obsidian: this library instance was unloaded; load a fresh copy", 2)
+    end
+
     WindowInfo = Library:Validate(WindowInfo, Templates.Window)
     local ViewportSize: Vector2 = workspace.CurrentCamera.ViewportSize
     if RunService:IsStudio() and ViewportSize.X <= 5 and ViewportSize.Y <= 5 then
@@ -11470,16 +11672,16 @@ function Library:CreateWindow(WindowInfo)
 
         Library:GiveSignal(SearchBox.Focused:Connect(function()
             Library.Registry[SearchBoxStroke].Color = "AccentColor"
-            TweenService:Create(SearchBoxStroke, Library.TweenInfo, {
+            TrackTween(TweenService:Create(SearchBoxStroke, Library.TweenInfo, {
                 Color = Library.Scheme.AccentColor,
-            }):Play()
+            })):Play()
         end))
 
         Library:GiveSignal(SearchBox.FocusLost:Connect(function()
             Library.Registry[SearchBoxStroke].Color = "OutlineColor"
-            TweenService:Create(SearchBoxStroke, Library.TweenInfo, {
+            TrackTween(TweenService:Create(SearchBoxStroke, Library.TweenInfo, {
                 Color = Library.Scheme.OutlineColor,
-            }):Play()
+            })):Play()
         end))
 
         local SearchIcon = Library:GetIcon("search")
@@ -11661,6 +11863,19 @@ function Library:CreateWindow(WindowInfo)
         local RawImage = Image
         Image = GetBgAssetUrl(Image)
 
+        --// An empty image must clear the current background; previously it
+        --// fell through as an invalid icon and was silently ignored.
+        if Image == nil or Image == "" then
+            BackgroundImage.Image = ""
+            BackgroundImage.ImageRectOffset = Vector2.zero
+            BackgroundImage.ImageRectSize = Vector2.zero
+
+            HasBackgroundImage = false
+            WindowInfo.BackgroundImage = ""
+            SaveBackgroundImage("")
+            return
+        end
+
         if typeof(Image) == "string" then
             local BackgroundIcon = Library:GetCustomIcon(Image)
 
@@ -11669,8 +11884,12 @@ function Library:CreateWindow(WindowInfo)
 
                 Library:ApplyLucideIcon(BackgroundImage, BackgroundIcon)
             elseif Image:match("http://") or Image:match("https://") then
+                --// The cache key must be unique per URL. Deriving it from the
+                --// base file name meant two domains serving `bg.png` shared
+                --// one cached image; the domain-qualified AssetName that was
+                --// computed here was never actually used for lookup.
                 local RawFileName = Image:match("(.+)%..+$")
-                local _, Domain = Image:match("^(https?://)([^/]+)");
+                local _, Domain = Image:match("^(https?://)([^/]+)")
 
                 if RawFileName and Domain then
                     local Extention = string.sub(Image, #RawFileName + 1, #Image)
@@ -11678,8 +11897,6 @@ function Library:CreateWindow(WindowInfo)
                     local FileName = FileNamePos and Image:sub(FileNamePos + 1) or nil
 
                     if FileName then
-                        ValidIcon = true
-
                         local AssetName = Domain .. FileName
                         if #AssetName > 255 then
                             local NewLength = 255 - #Domain - #Extention
@@ -11690,13 +11907,18 @@ function Library:CreateWindow(WindowInfo)
                             end
                         end
 
-                        if CustomImageManagerAssets[FileName] == nil then
-                            CustomImageManager.AddAsset(FileName, 0, Image)
+                        if CustomImageManagerAssets[AssetName] == nil then
+                            local Added = CustomImageManager.AddAsset(AssetName, 0, Image)
+                            ValidIcon = Added ~= false
                         else
-                            CustomImageManager.DownloadAsset(FileName, true)
+                            ValidIcon = true
+                            CustomImageManager.DownloadAsset(AssetName, true)
                         end
 
-                        BackgroundImage.Image = CustomImageManager.GetAsset(FileName)
+                        if CustomImageManagerAssets[AssetName] then
+                            BackgroundImage.Image = CustomImageManager.GetAsset(AssetName) or ""
+                        end
+
                         BackgroundImage.ImageRectOffset = Vector2.zero
                         BackgroundImage.ImageRectSize = Vector2.zero
                     end
@@ -11749,7 +11971,9 @@ function Library:CreateWindow(WindowInfo)
 
     function Window:SetCornerRadius(Radius: number)
         assert(typeof(Radius) == "number", "Expected number for Radius got: " .. typeof(Radius))
-        Radius = math.min(Radius, 20)
+        --// Negative radii produce inverted UDim corners; clamp to the
+        --// supported 0..20 range instead of only limiting the upper bound.
+        Radius = math.clamp(Radius, 0, 20)
 
         local RadiusHalf = UDim.new(0, Radius / 2)
         local RadiusUDim = UDim.new(0, Radius)
@@ -12926,7 +13150,7 @@ function Library:CreateWindow(WindowInfo)
 
                 if Library.Animations and Library.Animations.Groupbox then
                     local TweenInfo = Library.GroupboxTweenInfo or TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
-                    local Tween = TweenService:Create(GroupboxHolder, TweenInfo, { Size = TargetSize })
+                    local Tween = TrackTween(TweenService:Create(GroupboxHolder, TweenInfo, { Size = TargetSize }))
                     ResizeTween = Tween
 
                     local Connection; Connection = Library:GiveSignal(Tween.Completed:Once(function()
@@ -12975,7 +13199,7 @@ function Library:CreateWindow(WindowInfo)
                 GroupboxContainer.Visible = not Collapsed
                 if Library.Animations and Library.Animations.Groupbox then
                     local TweenInfo = Library.GroupboxTweenInfo or TweenInfo.new(0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
-                    local Tween = TweenService:Create(GroupboxCollapseArrow, TweenInfo, { Rotation = TargetRotation })
+                    local Tween = TrackTween(TweenService:Create(GroupboxCollapseArrow, TweenInfo, { Rotation = TargetRotation }))
                     CollapseArrowTween = Tween
 
                     local Connection; Connection = Library:GiveSignal(Tween.Completed:Connect(function()
@@ -13129,13 +13353,13 @@ function Library:CreateWindow(WindowInfo)
                 return
             end
 
-            TweenService:Create(TabLabel, Library.TweenInfo, {
+            TrackTween(TweenService:Create(TabLabel, Library.TweenInfo, {
                 TextTransparency = Hovering and 0.25 or 0.5,
-            }):Play()
+            })):Play()
             if TabIcon then
-                TweenService:Create(TabIcon, Library.TweenInfo, {
+                TrackTween(TweenService:Create(TabIcon, Library.TweenInfo, {
                     ImageTransparency = Hovering and 0.25 or 0.5,
-                }):Play()
+                })):Play()
             end
         end
 
@@ -13148,21 +13372,21 @@ function Library:CreateWindow(WindowInfo)
                 Library.ActiveTab:Hide()
             end
 
-            TweenService:Create(TabButton, Library.TweenInfo, {
+            TrackTween(TweenService:Create(TabButton, Library.TweenInfo, {
                 BackgroundTransparency = 0,
-            }):Play()
+            })):Play()
             if TabIndicator then
-                TweenService:Create(TabIndicator, Library.TweenInfo, {
+                TrackTween(TweenService:Create(TabIndicator, Library.TweenInfo, {
                     BackgroundTransparency = 0,
-                }):Play()
+                })):Play()
             end
-            TweenService:Create(TabLabel, Library.TweenInfo, {
+            TrackTween(TweenService:Create(TabLabel, Library.TweenInfo, {
                 TextTransparency = 0,
-            }):Play()
+            })):Play()
             if TabIcon then
-                TweenService:Create(TabIcon, Library.TweenInfo, {
+                TrackTween(TweenService:Create(TabIcon, Library.TweenInfo, {
                     ImageTransparency = 0,
-                }):Play()
+                })):Play()
             end
 
             if Description then
@@ -13180,24 +13404,24 @@ function Library:CreateWindow(WindowInfo)
         end
 
         function Tab:Hide()
-            TweenService:Create(TabButton, Library.TweenInfo, {
+            TrackTween(TweenService:Create(TabButton, Library.TweenInfo, {
                 BackgroundTransparency = 1,
-            }):Play()
+            })):Play()
 
             if TabIndicator then
-                TweenService:Create(TabIndicator, Library.TweenInfo, {
+                TrackTween(TweenService:Create(TabIndicator, Library.TweenInfo, {
                     BackgroundTransparency = 1,
-                }):Play()
+                })):Play()
             end
 
-            TweenService:Create(TabLabel, Library.TweenInfo, {
+            TrackTween(TweenService:Create(TabLabel, Library.TweenInfo, {
                 TextTransparency = 0.5,
-            }):Play()
+            })):Play()
 
             if TabIcon then
-                TweenService:Create(TabIcon, Library.TweenInfo, {
+                TrackTween(TweenService:Create(TabIcon, Library.TweenInfo, {
                     ImageTransparency = 0.5,
-                }):Play()
+                })):Play()
             end
 
             Library:PlayTabAnimation(Tab, false)
@@ -13490,16 +13714,16 @@ function Library:CreateWindow(WindowInfo)
 
             Box.Focused:Connect(function()
                 Library.Registry[BoxStroke].Color = "AccentColor"
-                TweenService:Create(BoxStroke, Library.TweenInfo, {
+                TrackTween(TweenService:Create(BoxStroke, Library.TweenInfo, {
                     Color = Library.Scheme.AccentColor,
-                }):Play()
+                })):Play()
             end)
 
             Box.FocusLost:Connect(function()
                 Library.Registry[BoxStroke].Color = "OutlineColor"
-                TweenService:Create(BoxStroke, Library.TweenInfo, {
+                TrackTween(TweenService:Create(BoxStroke, Library.TweenInfo, {
                     Color = Library.Scheme.OutlineColor,
-                }):Play()
+                })):Play()
             end)
 
             local Button = New("TextButton", {
@@ -13525,15 +13749,15 @@ function Library:CreateWindow(WindowInfo)
             )
 
             Button.MouseEnter:Connect(function()
-                TweenService:Create(Button, Library.TweenInfo, {
+                TrackTween(TweenService:Create(Button, Library.TweenInfo, {
                     TextTransparency = 0,
-                }):Play()
+                })):Play()
             end)
 
             Button.MouseLeave:Connect(function()
-                TweenService:Create(Button, Library.TweenInfo, {
+                TrackTween(TweenService:Create(Button, Library.TweenInfo, {
                     TextTransparency = 0.4,
-                }):Play()
+                })):Play()
             end)
 
             Button.InputBegan:Connect(function(Input)
@@ -13582,13 +13806,13 @@ function Library:CreateWindow(WindowInfo)
                 return
             end
 
-            TweenService:Create(TabLabel, Library.TweenInfo, {
+            TrackTween(TweenService:Create(TabLabel, Library.TweenInfo, {
                 TextTransparency = Hovering and 0.25 or 0.5,
-            }):Play()
+            })):Play()
             if TabIcon then
-                TweenService:Create(TabIcon, Library.TweenInfo, {
+                TrackTween(TweenService:Create(TabIcon, Library.TweenInfo, {
                     ImageTransparency = Hovering and 0.25 or 0.5,
-                }):Play()
+                })):Play()
             end
         end
 
@@ -13601,24 +13825,24 @@ function Library:CreateWindow(WindowInfo)
                 Library.ActiveTab:Hide()
             end
 
-            TweenService:Create(TabButton, Library.TweenInfo, {
+            TrackTween(TweenService:Create(TabButton, Library.TweenInfo, {
                 BackgroundTransparency = 0,
-            }):Play()
+            })):Play()
 
             if TabIndicator then
-                TweenService:Create(TabIndicator, Library.TweenInfo, {
+                TrackTween(TweenService:Create(TabIndicator, Library.TweenInfo, {
                     BackgroundTransparency = 0,
-                }):Play()
+                })):Play()
             end
 
-            TweenService:Create(TabLabel, Library.TweenInfo, {
+            TrackTween(TweenService:Create(TabLabel, Library.TweenInfo, {
                 TextTransparency = 0,
-            }):Play()
+            })):Play()
 
             if TabIcon then
-                TweenService:Create(TabIcon, Library.TweenInfo, {
+                TrackTween(TweenService:Create(TabIcon, Library.TweenInfo, {
                     ImageTransparency = 0,
-                }):Play()
+                })):Play()
             end
 
             Library:PlayTabAnimation(Tab, true)
@@ -13637,24 +13861,24 @@ function Library:CreateWindow(WindowInfo)
         end
 
         function Tab:Hide()
-            TweenService:Create(TabButton, Library.TweenInfo, {
+            TrackTween(TweenService:Create(TabButton, Library.TweenInfo, {
                 BackgroundTransparency = 1,
-            }):Play()
+            })):Play()
 
             if TabIndicator then
-                TweenService:Create(TabIndicator, Library.TweenInfo, {
+                TrackTween(TweenService:Create(TabIndicator, Library.TweenInfo, {
                     BackgroundTransparency = 1,
-                }):Play()
+                })):Play()
             end
 
-            TweenService:Create(TabLabel, Library.TweenInfo, {
+            TrackTween(TweenService:Create(TabLabel, Library.TweenInfo, {
                 TextTransparency = 0.5,
-            }):Play()
+            })):Play()
 
             if TabIcon then
-                TweenService:Create(TabIcon, Library.TweenInfo, {
+                TrackTween(TweenService:Create(TabIcon, Library.TweenInfo, {
                     ImageTransparency = 0.5,
-                }):Play()
+                })):Play()
             end
 
             Library:PlayTabAnimation(Tab, false)
@@ -13730,9 +13954,9 @@ function Library:CreateWindow(WindowInfo)
             Visible = true,
             Parent = MainFrame,
         })
-        TweenService:Create(DialogOverlay, Library.TweenInfo, {
+        TrackTween(TweenService:Create(DialogOverlay, Library.TweenInfo, {
             BackgroundTransparency = 0.5,
-        }):Play()
+        })):Play()
 
         DialogFrame = New("TextButton", {
             AnchorPoint = Vector2.new(0.5, 0.5),
@@ -13765,9 +13989,9 @@ function Library:CreateWindow(WindowInfo)
             Scale = 0.95,
             Parent = DialogFrame,
         })
-        TweenService:Create(DialogScale, Library.TweenInfo, {
+        TrackTween(TweenService:Create(DialogScale, Library.TweenInfo, {
             Scale = 1
-        }):Play()
+        })):Play()
         local _InnerPadding = New("UIPadding", {
             PaddingBottom = UDim.new(0, 15),
             PaddingLeft = UDim.new(0, 15),
@@ -13981,8 +14205,8 @@ function Library:CreateWindow(WindowInfo)
             end
             table.clear(Dialog.Elements)
 
-            local CloseTween = TweenService:Create(DialogScale, Library.TweenInfo, { Scale = 0.95 })
-            TweenService:Create(DialogOverlay, Library.TweenInfo, { BackgroundTransparency = 1 }):Play()
+            local CloseTween = TrackTween(TweenService:Create(DialogScale, Library.TweenInfo, { Scale = 0.95 }))
+            TrackTween(TweenService:Create(DialogOverlay, Library.TweenInfo, { BackgroundTransparency = 1 })):Play()
             CloseTween:Play()
 
             task.delay(Library.TweenInfo.Time, function()
@@ -14120,11 +14344,11 @@ function Library:CreateWindow(WindowInfo)
                 SetDisabled = function(self, Disabled)
                     IsActive = not Disabled
                     if Disabled then
-                        TweenService:Create(TextBtn, Library.TweenInfo, { BackgroundTransparency = 0.5 }):Play()
-                        TweenService:Create(BtnLabel, Library.TweenInfo, { TextTransparency = 0.5 }):Play()
+                        TrackTween(TweenService:Create(TextBtn, Library.TweenInfo, { BackgroundTransparency = 0.5 })):Play()
+                        TrackTween(TweenService:Create(BtnLabel, Library.TweenInfo, { TextTransparency = 0.5 })):Play()
                     else
-                        TweenService:Create(TextBtn, Library.TweenInfo, { BackgroundTransparency = 0 }):Play()
-                        TweenService:Create(BtnLabel, Library.TweenInfo, { TextTransparency = 0 }):Play()
+                        TrackTween(TweenService:Create(TextBtn, Library.TweenInfo, { BackgroundTransparency = 0 })):Play()
+                        TrackTween(TweenService:Create(BtnLabel, Library.TweenInfo, { TextTransparency = 0 })):Play()
                     end
                 end
             }
@@ -14134,15 +14358,15 @@ function Library:CreateWindow(WindowInfo)
 
             TextBtn.MouseEnter:Connect(function()
                 if not IsActive then return end
-                TweenService:Create(TextBtn, Library.TweenInfo, {
+                TrackTween(TweenService:Create(TextBtn, Library.TweenInfo, {
                     BackgroundColor3 = HoverColor
-                }):Play()
+                })):Play()
             end)
             TextBtn.MouseLeave:Connect(function()
                 if not IsActive then return end
-                TweenService:Create(TextBtn, Library.TweenInfo, {
+                TrackTween(TweenService:Create(TextBtn, Library.TweenInfo, {
                     BackgroundColor3 = ActiveColor
-                }):Play()
+                })):Play()
             end)
 
             TextBtn.MouseButton1Click:Connect(function()
@@ -14156,16 +14380,16 @@ function Library:CreateWindow(WindowInfo)
             end)
 
             if WaitTime > 0 then
-                TweenService:Create(ProgressBar, TweenInfo.new(WaitTime, Enum.EasingStyle.Linear), {
+                TrackTween(TweenService:Create(ProgressBar, TweenInfo.new(WaitTime, Enum.EasingStyle.Linear), {
                     Size = UDim2.new(1, 0, 0, 2)
-                }):Play()
+                })):Play()
 
                 task.delay(WaitTime, function()
                     ButtonWrap:SetDisabled(false)
                     if ProgressBar then
-                        TweenService:Create(ProgressBar, Library.TweenInfo, {
+                        TrackTween(TweenService:Create(ProgressBar, Library.TweenInfo, {
                             BackgroundTransparency = 1
-                        }):Play()
+                        })):Play()
                     end
                 end)
             end
@@ -14205,9 +14429,9 @@ function Library:CreateWindow(WindowInfo)
             end
 
             if Cache[Prop] ~= nil and Cache[Prop] ~= 1 then
-                TweenService:Create(Desc, Library.WindowAnimationInfo, {
+                TrackTween(TweenService:Create(Desc, Library.WindowAnimationInfo, {
                     [Prop] = Library.Toggled and Cache[Prop] or 1,
-                }):Play()
+                })):Play()
             end
         end
     end
@@ -14328,17 +14552,17 @@ function Library:CreateWindow(WindowInfo)
             Parent = DividerLine,
         })
         SidebarGrabber.MouseEnter:Connect(function()
-            TweenService:Create(DividerLine, Library.TweenInfo, {
+            TrackTween(TweenService:Create(DividerLine, Library.TweenInfo, {
                 BackgroundColor3 = Library:GetLighterColor(Library.Scheme.OutlineColor),
-            }):Play()
+            })):Play()
         end)
         SidebarGrabber.MouseLeave:Connect(function()
             if Dragging then
                 return
             end
-            TweenService:Create(DividerLine, Library.TweenInfo, {
+            TrackTween(TweenService:Create(DividerLine, Library.TweenInfo, {
                 BackgroundColor3 = Library.Scheme.OutlineColor,
-            }):Play()
+            })):Play()
         end)
 
         SidebarGrabber.InputBegan:Connect(function(Input: InputObject)
@@ -14358,9 +14582,9 @@ function Library:CreateWindow(WindowInfo)
                 end
 
                 Library.CantDragForced = false
-                TweenService:Create(DividerLine, Library.TweenInfo, {
+                TrackTween(TweenService:Create(DividerLine, Library.TweenInfo, {
                     BackgroundColor3 = Library.Scheme.OutlineColor,
-                }):Play()
+                })):Play()
 
                 Dragging = false
                 if Changed and Changed.Connected then
@@ -14528,6 +14752,10 @@ function Library:CreateLoading(LoadingInfo)
     ParentUI(ScreenGui)
     Loading.ScreenGui = ScreenGui
     SetAlwaysOnTop(ScreenGui, LoadingInfo.AlwaysOnTop)
+
+    ScreenGui.Destroying:Connect(function()
+        Loading.Destroyed = true
+    end)
 
     ScreenGui.DescendantRemoving:Connect(function(Instance)
         task.defer(function()
@@ -14701,11 +14929,11 @@ function Library:CreateLoading(LoadingInfo)
 
     local RotationTween
     if LoadingInfo.LoadingIconTweenTime > 0 then
-        RotationTween = TweenService:Create(
+        RotationTween = TrackTween(TweenService:Create(
             LoadingIcon,
             TweenInfo.new(LoadingInfo.LoadingIconTweenTime, Enum.EasingStyle.Linear, Enum.EasingDirection.Out, -1),
             { Rotation = 360 }
-        )
+        ))
         RotationTween:Play()
     end
 
@@ -14894,9 +15122,9 @@ function Library:CreateLoading(LoadingInfo)
             SidebarDivider.Visible = true
         end
 
-        TweenService:Create(MainFrame, Library.TweenInfo, { Size = UDim2.fromOffset(FinalWidth, FinalHeight) }):Play()
-        TweenService:Create(SideBar, Library.TweenInfo, { Position = UDim2.fromOffset(Loading.ContentWidth, 0), Size = UDim2.new(0, ShowSidebar and Loading.SidebarWidth or 0, 1, 0) }):Play()
-        TweenService:Create(Container, Library.TweenInfo, { Size = UDim2.new(0, ShowSidebar and Loading.ContentWidth or Loading.WindowWidth, 1, 0) }):Play()
+        TrackTween(TweenService:Create(MainFrame, Library.TweenInfo, { Size = UDim2.fromOffset(FinalWidth, FinalHeight) })):Play()
+        TrackTween(TweenService:Create(SideBar, Library.TweenInfo, { Position = UDim2.fromOffset(Loading.ContentWidth, 0), Size = UDim2.new(0, ShowSidebar and Loading.SidebarWidth or 0, 1, 0) })):Play()
+        TrackTween(TweenService:Create(Container, Library.TweenInfo, { Size = UDim2.new(0, ShowSidebar and Loading.ContentWidth or Loading.WindowWidth, 1, 0) })):Play()
 
         if not ShowSidebar then
             task.delay(Library.TweenInfo.Time, function()
@@ -14954,11 +15182,11 @@ function Library:CreateLoading(LoadingInfo)
         end
 
         if TweenTime > 0 then
-            RotationTween = TweenService:Create(
+            RotationTween = TrackTween(TweenService:Create(
                 LoadingIcon,
                 TweenInfo.new(TweenTime, Enum.EasingStyle.Linear, Enum.EasingDirection.Out, -1),
                 { Rotation = 360 }
-            )
+            ))
             RotationTween:Play()
         else
             LoadingIcon.Rotation = 0
@@ -14970,16 +15198,24 @@ function Library:CreateLoading(LoadingInfo)
     end
 
     function Loading:SetCurrentStep(Step)
-        Loading.CurrentStep = math.clamp(Step, 0, Loading.TotalSteps)
+        --// TotalSteps may be zero/invalid; avoid a division by zero and the
+        --// inf/NaN UDim2 scale it would otherwise produce.
+        local Total = math.max(1, tonumber(Loading.TotalSteps) or 1)
+        Loading.CurrentStep = math.clamp(tonumber(Step) or 0, 0, Total)
 
-        local Progress = Loading.CurrentStep / Loading.TotalSteps
-        TweenService:Create(SliderFill, Library.TweenInfo, { Size = UDim2.fromScale(Progress, 1) }):Play()
+        local Progress = Loading.CurrentStep / Total
+        TrackTween(TweenService:Create(SliderFill, Library.TweenInfo, { Size = UDim2.fromScale(Progress, 1) })):Play()
 
-        ProgressLabel.Text = string.format("%d/%d", Loading.CurrentStep, Loading.TotalSteps)
+        ProgressLabel.Text = string.format("%d/%d", Loading.CurrentStep, Total)
     end
 
     function Loading:SetTotalSteps(Steps)
-        Loading.TotalSteps = Steps
+        Steps = tonumber(Steps)
+        if not Steps or Steps < 1 then
+            Steps = 1
+        end
+
+        Loading.TotalSteps = math.floor(Steps)
         Loading:SetCurrentStep(Loading.CurrentStep)
     end
 
@@ -15132,14 +15368,14 @@ function Library:CreateLoading(LoadingInfo)
             local HoverColor = Variant == "Ghost" and Library.Scheme.MainColor or Library:GetBetterColor(ActiveColor, 10)
 
             TextBtn.MouseEnter:Connect(function()
-                TweenService:Create(TextBtn, Library.TweenInfo, {
+                TrackTween(TweenService:Create(TextBtn, Library.TweenInfo, {
                     BackgroundColor3 = HoverColor
-                }):Play()
+                })):Play()
             end)
             TextBtn.MouseLeave:Connect(function()
-                TweenService:Create(TextBtn, Library.TweenInfo, {
+                TrackTween(TweenService:Create(TextBtn, Library.TweenInfo, {
                     BackgroundColor3 = ActiveColor
-                }):Play()
+                })):Play()
             end)
 
             TextBtn.MouseButton1Click:Connect(function()
@@ -15253,29 +15489,36 @@ function Library:Unload()
 
     DisconnectAll()
 
-    --// Destroy elements
-    for Index = #Library.Tabs, 1, -1 do
-        local Tab = table.remove(Library.Tabs, Index)
-
-        if Tab and Tab.Destroy then
-            Library:SafeCallback(Tab.Destroy, Tab)
+    --// Destroy elements. Library.Tabs and the tooltip registry are keyed
+    --// maps, not arrays: using #/table.remove here never visited any entry.
+    local TabsToDestroy = {}
+    for _, Tab in pairs(Library.Tabs) do
+        if typeof(Tab) == "table" and Tab.Destroy then
+            table.insert(TabsToDestroy, Tab)
         end
     end
 
-    for Index = #Tooltips, 1, -1 do
-        local Tooltip = table.remove(Tooltips, Index)
+    for _, Tab in TabsToDestroy do
+        Library:SafeCallback(Tab.Destroy, Tab)
+    end
 
-        if Tooltip and Tooltip.Destroy then
-            Library:SafeCallback(Tooltip.Destroy, Tooltip)
+    local TooltipsToDestroy = {}
+    for _, Tooltip in pairs(Tooltips) do
+        if typeof(Tooltip) == "table" and Tooltip.Destroy then
+            table.insert(TooltipsToDestroy, Tooltip)
         end
     end
 
-    if Library.ActiveLoading then
-        Library.ActiveLoading:Destroy()
+    for _, Tooltip in TooltipsToDestroy do
+        Library:SafeCallback(Tooltip.Destroy, Tooltip)
+    end
+
+    if Library.ActiveLoading and Library.ActiveLoading.Destroy then
+        pcall(Library.ActiveLoading.Destroy, Library.ActiveLoading)
     end
 
     if ScreenGui then
-        ScreenGui:Destroy()
+        pcall(ScreenGui.Destroy, ScreenGui)
     end
 
     --// Cancel owned workers, never the caller's loader thread. A subsequent
@@ -15323,6 +15566,7 @@ function Library:Unload()
 
     table.clear(TransparencyCache)
     table.clear(ActiveTabTweens)
+    table.clear(NotifyOrder)
 
     for Thread in pairs(Trk.threads) do
         if Track.owners[Thread] == Trk then
@@ -15337,20 +15581,150 @@ function Library:Unload()
 
     if not next(Track.trackers) then
         Uninstall()
+
+        --// Nothing else uses the tracker: drop every reference it holds,
+        --// including the pending ring (which keeps up to 512 strong
+        --// references to instances, connections and threads) and the
+        --// thread->creator map, then publish the empty state by dropping the
+        --// global. A later execution finds no tracker, creates a fresh one
+        --// and reinstalls the hooks on its own.
+        if typeof(Track.pending) == "table" then
+            table.clear(Track.pending)
+        end
+
+        Track.pn = 0
+
+        if Track.pendingRefs then
+            table.clear(Track.pendingRefs)
+        end
+
         getgenv().__obsidian_track__ = nil
+    else
+        --// Other library instances are still alive and share the tracker, so
+        --// only this instance's own slot data may go. Clearing the shared
+        --// tables here used to wipe a live instance's thread bookkeeping.
+        if Track.pendingRefs then
+            for Thread, Owner in pairs(Track.pendingRefs) do
+                if Owner == Co or Track.owners[Owner] == nil then
+                    Track.pendingRefs[Thread] = nil
+                end
+            end
+        end
     end
 
     table.clear(Trk.conns)
     table.clear(Trk.threads)
     table.clear(Trk.insts)
 
-    Library.Toggle = function(...) end
-    Library.ScreenGui = nil
-    Library.Floats = nil
-    Library.Overlay = nil
-    Library.WindowContainer = nil
-    Library.KeybindFrame = nil
-    Library.KeybindContainer = nil
+    --// Purge every live handle and registry. Scripts keep `local Library`
+    --// alive and may reload while still holding the old reference, so a
+    --// single surviving handle (ScreenGui, Window, an element table, the
+    --// Scheme registry, LocalPlayer) keeps the entire destroyed GUI tree
+    --// reachable. Repointing a table was not enough: the old tables stayed
+    --// alive through the element closures that captured them.
+    for _, Key in {
+        "ScreenGui", "Floats", "Overlay",
+        "Window", "WindowContainer",
+        "ActiveTab", "PreviousTab", "ActiveLoading", "ActiveDialog",
+        "KeybindFrame", "KeybindContainer",
+        "LocalPlayer", "LocalPlayerRef",
+    } do
+        Library[Key] = nil
+    end
+
+    --// Element and signal registries are emptied in place so that any table
+    --// a caller still holds (Library.Options, a saved Tooltips reference)
+    --// cannot pin destroyed instances either.
+    for _, Table in {
+        Library.Tabs, Library.TabButtons, Library.Notifications, Library.Dialogues,
+        Library.DraggableElements, Library.KeybindToggles, Library.DependencyBoxes,
+        Library.ContextMenus, Library.Scales, Library.ScalesOffset, Library.Corners,
+        Library.SpecificCorners, Library.Registry,
+        Options, Toggles, Buttons, Labels, Tooltips,
+        TransparencyCache, ActiveTabTweens, NotifyOrder,
+    } do
+        if typeof(Table) == "table" then
+            table.clear(Table)
+        end
+    end
+
+    --// Cancel every tween the library created. They target GUI instances
+    --// that are about to be destroyed; the repeating ones (loading icon
+    --// rotation, spinners) would otherwise keep animating for the rest of
+    --// the session and keep their targets alive.
+    for Tween in pairs(ActiveTweens) do
+        pcall(Tween.Cancel, Tween)
+        pcall(Tween.Destroy, Tween)
+    end
+
+    table.clear(ActiveTweens)
+
+    Library.Tabs = {}
+    Library.TabButtons = {}
+    Library.Notifications = {}
+    Library.Dialogues = {}
+    Library.DraggableElements = {}
+    Library.KeybindToggles = {}
+    Library.DependencyBoxes = {}
+    Library.ContextMenus = {}
+    Library.Scales = {}
+    Library.ScalesOffset = {}
+    Library.Corners = {}
+    Library.SpecificCorners = {}
+    Library.Registry = {}
+    Library.Signals = {}
+    Library.UnloadSignals = {}
+    Library.Options = {}
+    Library.Toggles = {}
+    Library.Buttons = {}
+    Library.Labels = {}
+    Library.Toggled = false
+
+    --// Reset the scheme instead of clearing it: a ThemeManager that kept the
+    --// table reference would otherwise read/write through it forever.
+    if typeof(Library.Scheme) == "table" then
+        table.clear(Library.Scheme)
+    end
+    Library.Scheme = {}
+
+    --// Replace every public method with an inert stub. Each real method is a
+    --// closure over the module's GUI locals (ScreenGui, NotificationArea,
+    --// Templates, Mouse, Cursor), so leaving even one on the table keeps the
+    --// whole destroyed tree alive for as long as the caller holds `Library`.
+    --// Stubs are quiet so a late call from a still-running script is harmless.
+    for Key, Value in pairs(Library) do
+        if typeof(Value) == "function" then
+            Library[Key] = function(...) end
+        elseif typeof(Value) == "table" and typeof(Value.ResetCursor) == "function" then
+            --// Nested public API tables (Library.Cursor) keep their shape but
+            --// lose every method, so they neither error nor retain the GUI.
+            for Method in pairs(Value) do
+                Value[Method] = function(...) end
+            end
+        end
+    end
+
+    --// The most commonly called entry points always get a stub, even on an
+    --// instance where they were never defined (or were already stubbed), so
+    --// `Library:Toggle()` after unload is never a nil-index error.
+    for _, Key in { "Toggle", "Notify", "Unload", "CreateWindow", "OnUnload", "GiveSignal" } do
+        Library[Key] = function(...) end
+    end
+
+    --// Restore the mouse cursor state the library may have taken over. The
+    --// helper waits a frame, so it runs without blocking unload.
+    task.spawn(RestoreMouseIcon)
+
+    --// Release the addon global too: it is set by addons/ThemeManager.lua
+    --// and otherwise keeps the unloaded instance (and its GUI) reachable.
+    local ThemeManagerGlobal = getgenv().ObsidianThemeManager
+    if type(ThemeManagerGlobal) == "table" and ThemeManagerGlobal.Library == Library then
+        if type(ThemeManagerGlobal.Unload) == "function" then
+            pcall(ThemeManagerGlobal.Unload, ThemeManagerGlobal)
+        else
+            getgenv().ObsidianThemeManager = nil
+        end
+    end
 
     --// An unload callback may have loaded a replacement while cleanup yielded.
     if getgenv().Library == Library then

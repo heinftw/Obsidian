@@ -149,7 +149,21 @@ local function IsValidFolderPath(Name: string): boolean
     return typeof(Name) == "string" and (
         Trim(Name) ~= "" and 
         not Name:match("^%s*$") and 
-        not Name:find('[<>:"|%?%*%z]')
+        not Name:find('[<>:"|%?%*%z]') and
+        not Name:find("%.%.") and
+        not Name:find("^[/\\]")
+    )
+end
+
+--// Theme names are appended directly to a filesystem path. Without this
+--// check a name like "../../other/file" escaped the themes folder and could
+--// read, overwrite or delete files outside it.
+local function IsValidThemeName(Name: string): boolean
+    return typeof(Name) == "string" and (
+        Trim(Name) ~= "" and
+        not Name:find("[/\\%z]") and
+        not Name:find("%.%.") and
+        not Name:find('^[%s%.]+$')
     )
 end
 
@@ -197,15 +211,15 @@ end
 
 --// Folder helper \\--
 local function SplitPath(Path: string): {string}
-	local Result = {}
-	local Current = ""
+    local Result = {}
+    local Current = ""
 
-	for Part in string.gmatch(Path, "[^/]+") do
-		Current = if Current == "" then Part else (Current .. "/" .. Part)
-		table.insert(Result, Current)
-	end
+    for Part in string.gmatch(Path, "[^/]+") do
+        Current = if Current == "" then Part else (Current .. "/" .. Part)
+        table.insert(Result, Current)
+    end
 
-	return Result
+    return Result
 end
 
 local function GetFolderPath(): false | string
@@ -220,6 +234,10 @@ local GetCurrentThemesPath = GetFolderPath
 
 --// Files helper \\--
 local function GetThemePath(ThemeName: string): false | string
+    if not IsValidThemeName(ThemeName) then
+        return false
+    end
+
     local CurrentThemesPath = GetCurrentThemesPath()
     return if CurrentThemesPath == false then false else string.format("%s/%s.json", CurrentThemesPath, ThemeName)
 end
@@ -292,6 +310,10 @@ function ThemeManager:ReloadCustomThemes()
 
     local FileNames = {}
     for _, FilePath in Files do
+        --// Atomic writes stage "<name>.json.tmp" and "<name>.json.bak" next to
+        --// the real file; listing them would show phantom entries.
+        if FilePath:match("%.tmp$") or FilePath:match("%.bak$") then continue end
+
         local RawFileName = FilePath:match("(.+)%..+$")
         if not RawFileName then continue end
 
@@ -364,11 +386,67 @@ function ThemeManager:SaveCustomTheme(ThemeName: string): any
         return false, EncodeErrorMessage
     end
 
-    local SuccessWrite, ErrorMessage = pcall(writefile, ThemePath, EncodedData)
+    --// Stage the write under a temp name and verify it before replacing the
+    --// existing theme, so a failed write cannot destroy a good theme file.
+    local TempPath = ThemePath .. ".tmp"
+    local SuccessWrite, ErrorMessage = pcall(writefile, TempPath, EncodedData)
     if not SuccessWrite then
+        pcall(delfile, TempPath)
         return false, "Failed to write theme file: " .. tostring(ErrorMessage)
     end
 
+    local SuccessVerify, Verified = pcall(readfile, TempPath)
+    if not (SuccessVerify and typeof(Verified) == "string" and Verified == EncodedData) then
+        pcall(delfile, TempPath)
+        return false, "Failed to verify theme file"
+    end
+
+    --// Executors expose no rename, so replace via a second verified write.
+    --// The backup is removed only after the new file reads back intact, so a
+    --// failed second write can restore the previous contents.
+    local BackupPath = ThemePath .. ".bak"
+    local HadOriginal = isfile(ThemePath)
+    local HasBackup = false
+    if HadOriginal then
+        local SuccessBackup, Original = pcall(readfile, ThemePath)
+        if SuccessBackup and typeof(Original) == "string" then
+            HasBackup = (pcall(writefile, BackupPath, Original))
+        end
+    end
+
+    local SuccessMove = (pcall(writefile, ThemePath, Verified))
+    local SuccessFinal, FinalData = false, nil
+    if SuccessMove then
+        SuccessFinal, FinalData = pcall(readfile, ThemePath)
+    end
+
+    if not (SuccessFinal and FinalData == Verified) then
+        --// Put the previous contents back. If even that fails, the backup
+        --// stays on disk: it is the only readable copy left.
+        local Restored = false
+        if HasBackup then
+            local SuccessBackupRead, BackupData = pcall(readfile, BackupPath)
+            if SuccessBackupRead and typeof(BackupData) == "string" then
+                Restored = (pcall(writefile, ThemePath, BackupData))
+            end
+        end
+
+        pcall(delfile, TempPath)
+
+        if not Restored then
+            if HasBackup then
+                return false, "Failed to finalize theme file; previous contents kept in " .. BackupPath
+            end
+
+            return false, "Failed to finalize theme file"
+        end
+
+        pcall(delfile, BackupPath)
+        return false, "Failed to finalize theme file"
+    end
+
+    pcall(delfile, TempPath)
+    pcall(delfile, BackupPath)
     return true
 end
 
@@ -386,6 +464,11 @@ function ThemeManager:Delete(ThemeName: string): (boolean | string?)
     if not SuccessDelete then
         return false, "Failed to delete theme file: " .. tostring(ErrorMessage)
     end
+
+    --// Sweep staging files a failed save may have left behind, so deleting a
+    --// theme also drops its recoverable backup copy.
+    pcall(delfile, ThemePath .. ".tmp")
+    pcall(delfile, ThemePath .. ".bak")
 
     if ThemeName == ThemeManager.DefaultThemeName then
         ThemeManager:DeleteDefaultTheme()
@@ -425,6 +508,10 @@ function ThemeManager:SetDefaultTheme(Theme: any)
     assert(ThemeManager.Library, "Library is not set, call ThemeManager:SetLibrary(Library) first.")
     assert(not ThemeManager.AppliedToTab, "Cannot set default theme after applying ThemeManager to a tab!")
 
+    if typeof(Theme) ~= "table" then
+        return false, "Invalid theme data"
+    end
+
     local Library = ThemeManager.Library
     local DefaultThemeData = ThemeManager.BuiltInThemes["Default"][2]
 
@@ -440,9 +527,18 @@ function ThemeManager:SetDefaultTheme(Theme: any)
             FinalTheme[SchemeIndex] = string.format("#%s", IndexData:ToHex())
 
         elseif IndexType == "string" then
-            LibraryScheme[SchemeIndex] = Color3.fromHex(IndexData)
-            FinalTheme[SchemeIndex] = if IndexData:sub(1, 1) == "#" then IndexData else string.format("#%s", IndexData)
-        
+            --// A malformed hex string used to throw here, leaving half the
+            --// scheme applied. Fall back to the built-in value instead.
+            local SuccessColor, ParsedColor = pcall(Color3.fromHex, IndexData)
+            if SuccessColor then
+                LibraryScheme[SchemeIndex] = ParsedColor
+                FinalTheme[SchemeIndex] = if IndexData:sub(1, 1) == "#" then IndexData else string.format("#%s", IndexData)
+            else
+                local Value = DefaultThemeData[SchemeIndex]
+                LibraryScheme[SchemeIndex] = Color3.fromHex(Value)
+                FinalTheme[SchemeIndex] = Value
+            end
+
         else
             local Value = DefaultThemeData[SchemeIndex]
             LibraryScheme[SchemeIndex] = Color3.fromHex(Value)
@@ -454,14 +550,14 @@ function ThemeManager:SetDefaultTheme(Theme: any)
     local FontFace = Theme["FontFace"]
     local FontFaceType = typeof(FontFace)
     
-    if FontFaceType == "EnumItem" then
+    if FontFaceType == "EnumItem" and FontFace.EnumType == Enum.Font then
         LibraryScheme.Font = Font.fromEnum(FontFace)
         FinalTheme.FontFace = FontFace.Name
 
-    elseif FontFaceType == "string" then
+    elseif FontFaceType == "string" and Enum.Font[FontFace] then
         LibraryScheme.Font = Font.fromEnum(Enum.Font[FontFace] :: Enum.Font)
         FinalTheme.FontFace = FontFace
-    
+
     else
         LibraryScheme.Font = Font.fromEnum(Enum.Font.Code)
         FinalTheme.FontFace = "Code"
@@ -477,6 +573,7 @@ function ThemeManager:SetDefaultTheme(Theme: any)
     ThemeManager.BuiltInThemes["Default"] = { 1, FinalTheme }
 
     Library:UpdateColorsUsingRegistry()
+    return true
 end
 
 function ThemeManager:SaveDefault(ThemeName: string): (boolean, string?)
@@ -515,7 +612,13 @@ function ThemeManager:LoadDefault()
     end
 
     if not ThemeManager:GetCustomTheme(ThemeName) then
-        ThemeManager.Library.Options.ThemeManager_ThemeList:SetValue(ThemeName)
+        --// Built-in themes are applied by selecting them in the list; guard
+        --// against UI that has not been built (or was destroyed).
+        local ThemeList = ThemeManager.Library.Options and ThemeManager.Library.Options.ThemeManager_ThemeList
+        if ThemeList then
+            ThemeList:SetValue(ThemeName)
+        end
+
         return
     end
 
@@ -648,6 +751,7 @@ function ThemeManager:ApplyThemeData(ThemeData: any): (boolean, string?)
     end
 
     local Library = ThemeManager.Library
+    local Applied, Warnings = 0, {}
 
     for Index, Value in ThemeData do
         if Index == "VideoLink" then
@@ -658,16 +762,26 @@ function ThemeManager:ApplyThemeData(ThemeData: any): (boolean, string?)
         local FinalValue = Value
 
         if Index == "FontFace" then
-            if typeof(Value) ~= "string" or not Enum.Font[Value] then continue end
+            if typeof(Value) ~= "string" or not Enum.Font[Value] then
+                table.insert(Warnings, string.format("invalid font %q", tostring(Value)))
+                continue
+            end
             ThemeManager.Library:SetFont(Enum.Font[Value])
 
         elseif Index == "BackgroundImage" then
-            if typeof(Value) ~= "string" or Value == "" then continue end
+            --// An empty string is a valid request: it clears the image.
+            if typeof(Value) ~= "string" then
+                table.insert(Warnings, "invalid background image")
+                continue
+            end
             ThemeManager.Library:SetBackgroundImage(Value)
 
         elseif table.find(SchemeIndexes, Index) then
             local SuccessColor, Color = pcall(Color3.fromHex, Value)
-            if not SuccessColor then continue end
+            if not SuccessColor then
+                table.insert(Warnings, string.format("invalid color for %s", tostring(Index)))
+                continue
+            end
 
             FinalValue = Color
             Library.Scheme[Index] = FinalValue
@@ -676,12 +790,23 @@ function ThemeManager:ApplyThemeData(ThemeData: any): (boolean, string?)
             continue --// Unrecognized field, ignore it
         end
 
+        Applied += 1
         if Element then
             Element:SetValue(FinalValue)
         end
     end
 
+    if Applied == 0 then
+        local Message = table.concat(Warnings, ", ")
+        return false, if Message == "" then "no recognized theme fields" else Message
+    end
+
     ThemeManager:ThemeUpdate()
+
+    if #Warnings > 0 then
+        return true, table.concat(Warnings, ", ")
+    end
+
     return true
 end
 
@@ -861,7 +986,11 @@ function ThemeManager:CreateThemeManager(Themesbox: any)
 
     Themesbox:AddButton("Set as default", function()
         local ThemeName = ThemeList.Value
-        ThemeManager:SaveDefault(ThemeName)
+        local Success, ErrorMessage = ThemeManager:SaveDefault(ThemeName)
+        if not Success then
+            ThemeManager.Library:Notify(string.format("Failed to set default theme: %s", tostring(ErrorMessage)))
+            return
+        end
 
         ThemeManager.Library:Notify(string.format("Successfully set default theme to %q", ThemeName))
         RefreshDefaultThemeLabel()
@@ -968,8 +1097,17 @@ function ThemeManager:CreateThemeManager(Themesbox: any)
             return
         end
 
-        ThemeManager:ApplyTheme(Name)
-        ThemeManager.Library:Notify(string.format("Successfully loaded theme %q", Name))
+        local Success, ErrorMessage = ThemeManager:ApplyTheme(Name)
+        if not Success then
+            ThemeManager.Library:Notify(string.format("Failed to load theme %q: %s", Name, tostring(ErrorMessage)))
+            return
+        end
+
+        if ErrorMessage then
+            ThemeManager.Library:Notify(string.format("Loaded theme %q with warnings: %s", Name, ErrorMessage))
+        else
+            ThemeManager.Library:Notify(string.format("Successfully loaded theme %q", Name))
+        end
     end)
 
     Themesbox:AddButton("Overwrite theme", function()
@@ -1034,7 +1172,12 @@ function ThemeManager:CreateThemeManager(Themesbox: any)
             return
         end
 
-        ThemeManager:SaveDefault(Name)
+        local Success, ErrorMessage = ThemeManager:SaveDefault(Name)
+        if not Success then
+            ThemeManager.Library:Notify(string.format("Failed to set default theme: %s", tostring(ErrorMessage)))
+            return
+        end
+
         ThemeManager.Library:Notify(string.format("Successfully set default theme to %q", Name))
         RefreshDefaultThemeLabel()
     end)
@@ -1138,7 +1281,11 @@ function ThemeManager:CreateThemeManager(Themesbox: any)
     AccentColor:OnChanged(UpdateTheme)
     OutlineColor:OnChanged(UpdateTheme)
     FontColor:OnChanged(UpdateTheme)
-    FontFace:OnChanged(function(Value) ThemeManager.Library:SetFont(Enum.Font[Value]) end)
+    FontFace:OnChanged(function(Value)
+        if Enum.Font[Value] then
+            ThemeManager.Library:SetFont(Enum.Font[Value])
+        end
+    end)
     BackgroundImage:OnChanged(function(Value) ThemeManager.Library:SetBackgroundImage(Value) end)
 
     --// Load default
@@ -1167,5 +1314,18 @@ function ThemeManager:ApplyToGroupbox(Groupbox: any)
     return ThemeManager:CreateThemeManager(Groupbox)
 end
 
+--// A stale global kept the previous ThemeManager (and its Library reference,
+--// options and GUI closures) alive after that library was unloaded. Replace it
+--// with the newest instance and drop it during unload.
 getgenv().ObsidianThemeManager = ThemeManager
+
+function ThemeManager:Unload()
+    ThemeManager.Library = nil
+    ThemeManager.AppliedToTab = false
+
+    if getgenv().ObsidianThemeManager == ThemeManager then
+        getgenv().ObsidianThemeManager = nil
+    end
+end
+
 return ThemeManager
