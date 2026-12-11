@@ -30,3 +30,9 @@ declare function delfile(path: string): ()
 declare function delfolder(path: string): ()
 declare function loadfile(path: string, chunkname: string?): ((...any) -> ...any?, string?)
 declare function dofile(path: string): ()
+
+-- The library hooks these to attribute instances/threads/connections to a
+-- library instance; they are also used by addons for cloning globals.
+declare function hookfunction(target: (...any) -> ...any, replacement: (...any) -> ...any): (...any) -> ...any
+declare function hookmetamethod(target: any, metamethod: string, replacement: (...any) -> ...any): (...any) -> ...any
+declare function loadstring(source: string, chunkname: string?): ((...any) -> ...any?, string?)

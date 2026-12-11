@@ -6,6 +6,43 @@
 + Unload preserves the global Library reference if a replacement was loaded during cleanup
 + Shared hidden-UI parent containers are no longer treated as script-owned instances during cleanup
 + GUI parenting falls back to CoreGui when gethui returns a detached cached container
++ Unload now actually destroys dictionary-keyed tabs and disconnects tooltip signals
++ Unload releases Window/ActiveTab/ActiveLoading handles and resets option tables
++ Unload purges every live handle (ScreenGui/Window/LocalPlayer/Cursor) and empties every registry
++ Unload replaces all methods with inert stubs so a retained Library cannot reach the destroyed GUI
++ Unload cancels every tween it created, including the forever-repeating spinners
++ Unload clears the shared tracker only when it is the last instance; until then live instances keep theirs
++ Unload stops notification timer threads and key-picker waits that used to poll after the GUI was gone
++ GiveSignal disconnects instead of accumulating once the library is unloaded
++ Unload restores the system cursor and releases the ThemeManager addon global
++ Library:Validate no longer returns (and lets callers mutate) shared templates
++ Library:CreateWindow rejects a second window and use after Unload
++ Notify treats missing Title/Description as nil instead of the string "nil"
++ Forced asset re-downloads invalidate the cached getcustomasset handle
++ SetDPIScale, SetCornerRadius, SetTotalSteps, ChangeStep and SetNotifySide validate input
++ SaveManager/ThemeManager reject path traversal in folder, config and theme names
++ SaveManager:ClearIgnoreIndexes removes specific indexes from the ignore list
++ SaveManager/ThemeManager write configs/themes atomically instead of truncating on failure
++ A failed final write rolls back to the previous contents, or keeps a .bak copy if even that fails
++ Config/theme lists and deletes skip the .tmp/.bak staging files atomic writes create
++ SetIgnoreIndexes adds to the ignore list instead of replacing it, so IgnoreThemeSettings()
+  followed by SetIgnoreIndexes({...}) no longer drops the theme ignores
++ SaveManager:LoadJSON reports per-element failures instead of deferring them silently
++ ThemeManager surfaces load/save/default failures instead of always reporting success
++ ThemeManager applies an empty BackgroundImage (clears the image) instead of ignoring it
++ SetBackgroundImage accepts an empty value to clear the background
++ WaitForEvent cancels its timeout task and cannot double-fire
++ coroutine.resume only adopts threads the library created, never unrelated ones
+
+[changes]
++ Asset and icon-module URLs are pinned to a reviewed revision
++ SaveManager no longer creates folders as a side effect of being required
++ Example loader checks HttpGet/loadstring results and is pinned to a commit
++ init.luau uses @self requires and no longer exports a nil Types value
++ Library.d.luau declares the implemented methods and drops phantom ones
++ UNC.yml and .vscode/globals.d.luau declare hookfunction/hookmetamethod/loadstring/files APIs
++ tests are no longer gitignored; specs/ ships an executable regression suite (thirteen specs)
++ README documents quick start, lifecycle, addons, troubleshooting and development
 ```
 
 ## 28.09.2026

@@ -68,3 +68,55 @@ globals:
     args:
       - type: string
       - type: string
+  clonefunction:
+    args:
+      - type: any
+    must_use: true
+  copyfunction:
+    args:
+      - type: any
+    must_use: true
+  hookfunction:
+    args:
+      - type: any
+      - type: any
+    must_use: true
+  hookmetamethod:
+    args:
+      - type: any
+      - type: string
+      - type: any
+    must_use: true
+  loadstring:
+    args:
+      - type: string
+      - required: false
+        type: string
+    must_use: true
+  delfile:
+    args:
+      - type: string
+  delfolder:
+    args:
+      - type: string
+  appendfile:
+    args:
+      - type: string
+      - type: string
+  loadfile:
+    args:
+      - type: string
+      - required: false
+        type: string
+    must_use: true
+  dofile:
+    args:
+      - type: string
+  readfile:
+    args:
+      - type: string
+    must_use: true
+  listfiles:
+    args:
+      - type: string
+    must_use: true

@@ -1,3 +1,15 @@
-tests/
 .claude/worktrees/*
 roblox.yml
+
+# Packaged artifacts
+*.zip
+*.rbxl
+*.rbxlx
+
+# Editor/tooling output
+.DS_Store
+node_modules/
+
+# Python bytecode from specs/run.py
+__pycache__/
+*.pyc
