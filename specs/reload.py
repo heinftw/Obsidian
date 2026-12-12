@@ -1,10 +1,18 @@
-"""Verify a reload after unload reinstalls hooks on a fresh tracker.
+"""Verify a reload is clean: no hook bookkeeping survives an unload.
 
 python3 specs/reload.py /path/to/luau
 
-Unload drops the tracker global once no instance uses it. The next execution
-must create a new tracker and install the hooks again, otherwise the reloaded
-library silently loses all thread/connection bookkeeping.
+Unload used to reach into a shared tracker global, uninstall process-wide hooks
+and clear a pending-reference ring before dropping the global. All of that is
+gone: ownership maps live on the instance, so unload has no global state to
+restore and a reload starts from an empty slate.
+
+Two things must hold:
+
+1. A clean load publishes no global tracker and touches no hook function.
+2. A load that *finds* stale hook bookkeeping from an older version undoes
+   those hooks and clears the fields, instead of adopting them and keeping the
+   client hooked forever.
 """
 from pathlib import Path
 import subprocess
@@ -14,80 +22,95 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 source = (root / "Library.lua").read_text()
 
-# Install() + Uninstall() are the module-level tracking machinery.
-install_start = source.index("local function Install()")
-uninstall_start = source.index("local function Uninstall()")
-uninstall_end = source.index("\nend\n", uninstall_start) + len("\nend\n")
+start = source.index("local function WeakMap()")
+end = source.index("local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()")
+bootstrap = source[start:end]
 
-# Tracker bootstrap (Track creation) is above PushPending.
-track_start = source.index("--// Supersede")
-track_end = source.index("local Trk = {")
-bootstrap = source[track_start:track_end]
-machinery = source[install_start:uninstall_end]
-
-fixture = r'''
-local function WeakMap() return setmetatable({}, { __mode = "k" }) end
+preamble = r'''
 local Env = {}
 local function getgenv() return Env end
 
---// Roblox fixtures the hooks need.
-local InstalledHooks, UninstalledHooks = {}, {}
-local Heartbeat = {}
-hookmetamethod = function(Target, Name, Fn)
-    table.insert(InstalledHooks, Name)
-    return function() end
-end
-hookfunction = function(Target, Fn)
-    table.insert(InstalledHooks, tostring(Target))
-    return function() end
-end
+--// Stand-in hook functions. Recording a restore is how the spec proves stale
+--// state was undone rather than resumed.
+local Restored = {}
+hookfunction = function(Target, Prev) Restored[#Restored + 1] = tostring(Target) end
+hookmetamethod = function(Target, Name, Prev) Restored[#Restored + 1] = tostring(Name) end
 
-local RunService = { Heartbeat = Heartbeat }
-task = { spawn = function(Fn) return coroutine.create(Fn) end,
-         defer = function(Fn) return coroutine.create(Fn) end,
-         delay = function(_, Fn) return coroutine.create(Fn) end }
-Instance = { new = function() return {} end }
+local RunService = { Heartbeat = {} }
+local Instance = { new = function() return {} end }
 
-BOOTSTRAP
-MACHINERY
+--// Roblox script bodies run on a coroutine; the wasm harness has no ambient
+--// one, so model the real environment rather than relaxing the code.
+local LoaderThread = coroutine.create(function() end)
+local RealRunning = coroutine.running
+coroutine.running = function() return RealRunning() or LoaderThread end
+
+local task = {
+    defer = function(Fn, ...) return coroutine.create(Fn) end,
+    spawn = function(Fn, ...) return coroutine.create(Fn) end,
+    delay = function(_, Fn, ...) return coroutine.create(Fn) end,
+}
 '''
 
-checks = r'''
---// First load: the module bootstrap created a tracker; hooks are not yet on.
-assert(Env.__obsidian_track__ == Track, "bootstrap did not publish the tracker")
-assert(Track.installed == false, "hooks were already installed")
-Install()
-assert(Track.installed == true, "first Install did not take effect")
-assert(#InstalledHooks > 0, "first Install installed no hooks")
-local FirstHookCount = #InstalledHooks
+clean_checks = r'''
+--// 1. A clean load publishes nothing global and touches no hook function.
+assert(Env.__obsidian_track__ == nil, "clean load published tracker state")
+assert(#Restored == 0, "clean load called a hook function")
 
---// Unload with the last tracker gone: hooks come off and the global is dropped.
-Track.trackers = {}
-Uninstall()
-Env.__obsidian_track__ = nil
-assert(Track.installed == false, "Uninstall did not clear the installed flag")
+--// 2. Ownership is instance-local: each load gets its own maps.
+assert(typeof(Trk) == "table", "load did not create an ownership table")
+assert(typeof(Trk.insts) == "table", "load did not create an instance map")
+assert(typeof(Threads) == "table", "load did not create a thread list")
 
---// Simulate the next execution finding no tracker: it must build a fresh one.
-Track = nil
-if type(Track) ~= "table" then
-    Track = {
-        installed = false, hooks = {}, owners = WeakMap(),
-        pending = {}, pendingRefs = WeakMap(), pn = 0, trackers = {},
-    }
-    Env.__obsidian_track__ = Track
-end
-
-assert(Env.__obsidian_track__ ~= nil, "reload did not publish a tracker")
-Install()
-assert(Track.installed == true, "reload did not reinstall the hooks")
-assert(#InstalledHooks > FirstHookCount, "reload installed no new hooks")
-
-print("PASS: reload after unload builds a fresh tracker and reinstalls hooks")
+print("PASS: clean load installs no hooks and publishes no global tracker")
 '''
 
-fixture = fixture.replace("BOOTSTRAP", bootstrap).replace("MACHINERY", machinery)
+stale_checks = r'''
+--// 3. Stale bookkeeping from an older version is undone, not adopted.
+assert(#Restored == 2,
+    "expected both stale hooks to be restored, restored " .. #Restored)
+assert(Env.__obsidian_track__.installed == false, "stale installed flag survived")
+assert(Env.__obsidian_track__.owners == nil, "stale owners table survived")
+assert(Env.__obsidian_track__.pending == nil, "stale pending ring survived")
+assert(Env.__obsidian_track__.pendingRefs == nil, "stale pendingRefs survived")
+assert(Env.__obsidian_track__.trackers == nil, "stale tracker set survived")
+assert(#Env.__obsidian_track__.hooks == 0, "stale hook list was not cleared")
 
-with tempfile.TemporaryDirectory() as directory:
-    path = Path(directory) / "reload.luau"
-    path.write_text(fixture + "\n" + checks)
-    subprocess.run([sys.argv[1] if len(sys.argv) > 1 else "luau", str(path)], check=True)
+print("PASS: stale hook bookkeeping is undone and cleared on load")
+'''
+
+
+def run(script_text: str) -> int:
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "reload.luau"
+        path.write_text(script_text)
+        return subprocess.run(
+            [sys.argv[1] if len(sys.argv) > 1 else "luau", str(path)]
+        ).returncode
+
+
+def main() -> int:
+    if "local function Install()" in source:
+        print("FAIL: Library.lua still contains the hook installer")
+        return 1
+
+    clean = preamble + "\n" + bootstrap + "\n" + clean_checks
+    if run(clean) != 0:
+        return 1
+
+    stale_state = r'''
+Env.__obsidian_track__ = {
+    installed = true,
+    hooks = {
+        { Meta = true, Target = RunService.Heartbeat, Name = "__index", Prev = function() end },
+        { Target = function() end, Prev = function() end },
+    },
+    owners = {}, pending = {}, pendingRefs = {}, pn = 0, trackers = {},
+}
+'''
+    stale = preamble + "\n" + stale_state + "\n" + bootstrap + "\n" + stale_checks
+    return run(stale)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

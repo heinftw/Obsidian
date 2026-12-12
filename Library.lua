@@ -33,19 +33,54 @@ local function WeakMap()
     return setmetatable({}, { __mode = "k" })
 end
 
+--// Ownership tracking, without touching the VM.
+--//
+--// This module used to install process-wide hooks on load: `hookfunction` for
+--// `Instance.new`, `coroutine.create/resume/wrap` and `task.spawn/defer/delay`,
+--// plus `hookmetamethod` on the shared `RBXScriptSignal.__index`. Every signal
+--// connection in the entire client therefore ran through a Lua closure, and
+--// every `Instance.new` and every coroutine creation in every script did too.
+--// On a game with a per-frame particle system (hundreds of `Instance.new`
+--// calls per second and dozens of per-frame connections) that is enough extra
+--// work per frame to stall or crash the client, and it fired even while the
+--// menu was closed.
+--//
+--// The tracker is now purely local. The library knows exactly which instances
+--// it creates (`Own`), which connections it opens (`GiveSignal`, plus the few
+--// element-level `Connections` tables) and which threads it starts
+--// (`TrackThread`), so nothing global is needed and no game code is proxied.
 local Track = getgenv().__obsidian_track__
-if type(Track) ~= "table" then
-    Track = {
-        installed = false,
-        hooks = {},
-        owners = WeakMap(),
-        pending = {},
-        pendingRefs = WeakMap(),
-        pn = 0,
-        trackers = {},
-    }
-    getgenv().__obsidian_track__ = Track
+
+--// Old versions left hook state behind in this global. Undo any hook that is
+--// still installed, then take the field back so a mixed-version session
+--// cannot resurrect the old machinery.
+if type(Track) == "table" then
+    local StaleHooks = Track.hooks
+    if type(StaleHooks) == "table" then
+        for Index = #StaleHooks, 1, -1 do
+            local Hook = StaleHooks[Index]
+            if typeof(Hook) == "table" then
+                pcall(function()
+                    if Hook.Meta then
+                        hookmetamethod(Hook.Target, Hook.Name, Hook.Prev)
+                    else
+                        hookfunction(Hook.Target, Hook.Prev)
+                    end
+                end)
+            end
+        end
+
+        table.clear(StaleHooks)
+    end
+
+    Track.installed = false
+    Track.owners = nil
+    Track.pending = nil
+    Track.pendingRefs = nil
+    Track.trackers = nil
 end
+
+Track = nil
 
 local Trk = {
     conns = WeakMap(),
@@ -53,250 +88,48 @@ local Trk = {
     insts = WeakMap(),
 }
 
-local function PushPending(Kind, Obj, Ref)
-    local Slot = (Track.pn % 512) + 1
-    Track.pn += 1
-    Track.pending[Slot] = { Kind, Obj, Ref }
+--// Threads started by this execution. Unload cancels these and nothing else,
+--// so a thread that merely waits on a signal is never killed mid-wait.
+local Threads = {}
+
+local function TrackThread(Thread)
+    if typeof(Thread) == "thread" then
+        Threads[Thread] = true
+        Trk.threads[Thread] = true
+    end
+
+    return Thread
 end
 
---// Threads created outside library code are recorded together with the
---// coroutine that created them (Ref). Later, if that creator is claimed by a
---// tracker, the thread is adopted too. This is what lets the resume hook tell
---// "a thread we created" apart from "an unrelated thread we happened to
---// resume", which must never be claimed.
-local function RecordThread(Owner, Thread, Co)
-    if Owner then
-        Owner.threads[Thread] = true
-        if Track.pendingRefs then
-            Track.pendingRefs[Thread] = nil
-        end
-    elseif type(Thread) == "thread" then
-        Track.pendingRefs = Track.pendingRefs or WeakMap()
-        Track.pendingRefs[Thread] = Co
-        PushPending("thread", Thread, Co)
-    end
+local function Own(Instance)
+    --// A parent chain walked under this flag must not hand the ancestors
+    --// (CoreGui/gethui containers) to the library.
+    Trk.pause = true
+    Trk.insts[Instance] = true
+    return Instance
 end
 
-local function WrapThread(Owner, Fn)
-    if not Owner or type(Fn) ~= "function" then
-        return Fn
-    end
-
-    return function(...)
-        local Co = coroutine.running()
-        Track.owners[Co] = Owner
-        Owner.threads[Co] = true
-        return Fn(...)
-    end
+--// Tracked thread wrappers. Nothing is hooked: the library calls these where
+--// it starts work of its own, so Unload can cancel exactly that work.
+local Defer = function(Fn, ...)
+    return TrackThread(task.defer(Fn, ...))
 end
 
-local function Claim(Owner)
-    local Pending = Track.pending
-    local Count = math.min(Track.pn, 512)
-    local Moved = true
-
-    while Moved do
-        Moved = false
-
-        for Index = 1, Count do
-            local Entry = Pending[Index]
-            if Entry and Track.owners[Entry[3]] == Owner then
-                if Entry[1] == "thread" then
-                    if not Track.owners[Entry[2]] then
-                        Track.owners[Entry[2]] = Owner
-                        Owner.threads[Entry[2]] = true
-                        if Track.pendingRefs then
-                            Track.pendingRefs[Entry[2]] = nil
-                        end
-                        Moved = true
-                    end
-                elseif Entry[1] == "conn" then
-                    Owner.conns[Entry[2]] = true
-                    Moved = true
-                else
-                    Owner.insts[Entry[2]] = true
-                    Moved = true
-                end
-
-                Pending[Index] = nil
-            end
-        end
-    end
+local Spawn = function(Fn, ...)
+    return TrackThread(task.spawn(Fn, ...))
 end
 
-local function Install()
-    if Track.installed then
-        return
-    end
-
-    local Hooks = Track.hooks
-    local Success = false
-
-    local OldIndex
-    if pcall(function()
-        OldIndex = hookmetamethod(RunService.Heartbeat, "__index", function(Self, Key)
-            local Value = OldIndex(Self, Key)
-            if Key ~= "Connect" and Key ~= "Once" then
-                return Value
-            end
-
-            return function(Signal, Callback, ...)
-                local Co = coroutine.running()
-                local Owner = Track.owners[Co]
-                local Fn = Callback
-
-                if Owner and type(Callback) == "function" then
-                    Fn = function(...)
-                        local ChildCo = coroutine.running()
-                        local Prev = Track.owners[ChildCo]
-                        Track.owners[ChildCo] = Owner
-                        local Results = table.pack(Callback(...))
-                        Track.owners[ChildCo] = Prev
-                        return table.unpack(Results, 1, Results.n)
-                    end
-                end
-
-                local Conn = Value(Signal, Fn, ...)
-                if typeof(Conn) ~= "RBXScriptConnection" then
-                    return Conn
-                end
-
-                if Owner then
-                    Owner.conns[Conn] = true
-                else
-                    PushPending("conn", Conn, Co)
-                end
-                return Conn
-            end
-        end)
-    end) and type(OldIndex) == "function" then
-        Hooks[#Hooks + 1] = { Meta = true, Target = RunService.Heartbeat, Name = "__index", Prev = OldIndex }
-        Success = true
-    end
-
-    local function HookFn(Target, Make)
-        local Prev
-        local Hook = Make(function(...)
-            return Prev(...)
-        end)
-        local Ok, Result = pcall(hookfunction, Target, Hook)
-        if Ok and type(Result) == "function" then
-            Prev = Result
-            Hooks[#Hooks + 1] = { Target = Target, Prev = Prev }
-            Success = true
-        end
-    end
-
-    HookFn(task.spawn, function(CallPrev)
-        return function(Fn, ...)
-            local Co = coroutine.running()
-            local Owner = Track.owners[Co]
-            local Thread = CallPrev(WrapThread(Owner, Fn), ...)
-            RecordThread(Owner, Thread, Co)
-            return Thread
-        end
-    end)
-
-    HookFn(task.defer, function(CallPrev)
-        return function(Fn, ...)
-            local Co = coroutine.running()
-            local Owner = Track.owners[Co]
-            local Thread = CallPrev(WrapThread(Owner, Fn), ...)
-            RecordThread(Owner, Thread, Co)
-            return Thread
-        end
-    end)
-
-    HookFn(task.delay, function(CallPrev)
-        return function(Delay, Fn, ...)
-            local Co = coroutine.running()
-            local Owner = Track.owners[Co]
-            local Thread = CallPrev(Delay, WrapThread(Owner, Fn), ...)
-            RecordThread(Owner, Thread, Co)
-            return Thread
-        end
-    end)
-
-    HookFn(coroutine.create, function(CallPrev)
-        return function(Fn)
-            local Thread = CallPrev(Fn)
-            local Co = coroutine.running()
-            RecordThread(Track.owners[Co], Thread, Co)
-            return Thread
-        end
-    end)
-
-    --// Adoption requires that the thread was created by the resuming
-    --// coroutine (or by a coroutine this tracker already owns). Inheriting the
-    --// resumer's owner used to steal unrelated threads that merely happened
-    --// to be resumed from a callback, so unloading this instance cancelled
-    --// other scripts' work.
-    HookFn(coroutine.resume, function(CallPrev)
-        return function(Thread, ...)
-            local Co = coroutine.running()
-            local Owner = Track.owners[Co]
-
-            if Owner and type(Thread) == "thread" and not Track.owners[Thread] and Track.pendingRefs then
-                local Creator = Track.pendingRefs[Thread]
-                if Creator ~= nil and (Creator == Co or Track.owners[Creator] == Owner) then
-                    Track.owners[Thread] = Owner
-                    Owner.threads[Thread] = true
-                    Track.pendingRefs[Thread] = nil
-                end
-            end
-
-            return CallPrev(Thread, ...)
-        end
-    end)
-
-    HookFn(coroutine.wrap, function(CallPrev)
-        return function(Fn, ...)
-            local Owner = Track.owners[coroutine.running()]
-            return CallPrev(WrapThread(Owner, Fn), ...)
-        end
-    end)
-
-    HookFn(Instance.new, function(CallPrev)
-        return function(ClassName, Parent)
-            local Inst = CallPrev(ClassName, Parent)
-            local Co = coroutine.running()
-            local Owner = Track.owners[Co]
-            if Owner then
-                Owner.insts[Inst] = true
-            else
-                PushPending("inst", Inst, Co)
-            end
-            return Inst
-        end
-    end)
-
-    Track.installed = Success
-    if not Success then
-        table.clear(Hooks)
-    end
+local Delay = function(Seconds, Fn, ...)
+    return TrackThread(task.delay(Seconds, Fn, ...))
 end
 
-local function Uninstall()
-    for Index = #Track.hooks, 1, -1 do
-        local Hook = Track.hooks[Index]
-        if Hook.Meta then
-            pcall(hookmetamethod, Hook.Target, Hook.Name, Hook.Prev)
-        else
-            pcall(hookfunction, Hook.Target, Hook.Prev)
-        end
-    end
-
-    table.clear(Track.hooks)
-    Track.installed = false
-end
-
-Install()
-
+--// Threads started by this execution. The loader thread itself is recorded so
+--// Unload can recognize it and must never cancel it.
 local MainThread = coroutine.running()
-Track.owners[MainThread] = Trk
-Trk.threads[MainThread] = true
-Track.trackers[Trk] = true
-Claim(Trk)
+if typeof(MainThread) == "thread" then
+    Threads[MainThread] = true
+    Trk.threads[MainThread] = true
+end
 
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
 local Mouse = cloneref(LocalPlayer:GetMouse())
@@ -617,7 +450,13 @@ local Library = {
 
     --// Mouse \\--
     OriginalMouseIconEnabled = UserInputService.MouseIconEnabled,
-    ShowCursorBinding = string.sub(tostring({}), 10),
+
+    --// Render-step name used while the menu is open. It must be unique: it was
+    --// derived from `tostring({})`, which is a garbage-collected address that
+    --// can collide with a name another script already bound. UnbindFromRenderStep
+    --// is keyed only by that string, so a collision let this library silently
+    --// unbind *another script's* render step (and vice versa).
+    ShowCursorBinding = "Obsidian_Cursor_" .. tostring(os.clock()) .. "_" .. tostring(math.random(1, 1e9)),
 
     --// Image Manager \\--
     ImageManager = CustomImageManager,
@@ -1005,7 +844,7 @@ local function WaitForEvent(Event, Timeout, Condition)
     --// disconnect an already-used Once connection, keeping the Bindable
     --// (and the closure) alive for up to Timeout seconds per call.
     local TimeoutThread
-    TimeoutThread = task.delay(Timeout, function()
+    TimeoutThread = Delay(Timeout, function()
         if Finished then
             return
         end
@@ -1761,7 +1600,7 @@ function Library:UpdateSearch(SearchText)
         Library.ActiveTab:RefreshSides()
     elseif BestTab then
         local SearchMarker = SearchText
-        task.defer(function()
+        Defer(function()
             if Library.SearchText ~= SearchMarker then
                 return
             end
@@ -2002,7 +1841,9 @@ local function FillInstance(Table: { [string]: any }, Instance: GuiObject)
 end
 
 local function New(ClassName: string, Properties: { [string]: any }): any
-    local Instance = Instance.new(ClassName)
+    --// Own() must run before the parent is assigned: once the instance is
+    --// parented, walking its ancestry would see gethui/CoreGui containers.
+    local Instance = Own(Instance.new(ClassName))
 
     if Templates[ClassName] then
         FillInstance(Templates[ClassName], Instance)
@@ -2045,9 +1886,10 @@ local function SafeParentUI(Instance: Instance, Parent: Instance | () -> Instanc
         Instance.Parent = Library.LocalPlayer:WaitForChild("PlayerGui", math.huge)
     end
 
-    --// gethui/protectgui can lazily create shared executor containers while
-    --// our Instance.new hook is active. They are hosts, not script-owned UI:
-    --// destroying them on unload breaks every later UI using the cached root.
+    --// Exercise the executor's shared containers once here so a lazily
+    --// created host is never mistaken for script-owned UI. They are hosts,
+    --// not elements: destroying them on unload breaks every later UI that
+    --// reuses the cached root.
     local Ancestor = Instance.Parent
     while Ancestor do
         Trk.insts[Ancestor] = nil
@@ -2098,7 +1940,7 @@ ScreenGui.Destroying:Connect(function()
         return
     end
 
-    task.defer(function()
+    Defer(function()
         if not Library.Unloaded then
             Library:Unload()
         end
@@ -2106,7 +1948,7 @@ ScreenGui.Destroying:Connect(function()
 end)
 
 ScreenGui.DescendantRemoving:Connect(function(Instance)
-    task.defer(function()
+    Defer(function()
         if Instance.Parent and Instance:IsDescendantOf(ScreenGui) then
             return
         end
@@ -2430,10 +2272,14 @@ function Library:GetTextBounds(Text: string, Font: Font, Size: number, Width: nu
     Params.RichText = true
     Params.Font = Font
     Params.Size = Size * Scale
+    --// CurrentCamera is briefly nil during respawns and teleports, and this
+    --// runs from a property listener on the tooltip label, so an unguarded
+    --// read here error-spams every frame while the camera is gone.
+    local Camera = workspace.CurrentCamera
     if Width then
         Params.Width = Width * Scale
     else
-        Params.Width = workspace.CurrentCamera.ViewportSize.X - 32
+        Params.Width = (Camera and Camera.ViewportSize.X or 1280) - 32
     end
 
     local Success, Bounds = pcall(TextService.GetTextBoundsAsync, TextService, Params)
@@ -2441,6 +2287,10 @@ function Library:GetTextBounds(Text: string, Font: Font, Size: number, Width: nu
         Params.RichText = false
         Success, Bounds = pcall(TextService.GetTextBoundsAsync, TextService, Params)
     end
+
+    --// One params object per call, thousands of calls per session: release it
+    --// instead of leaving the churn to the GC.
+    pcall(Params.Destroy, Params)
 
     if not Success or typeof(Bounds) ~= "Vector2" then
         --// Last resort so a blocked/failing measurement never breaks a hover:
@@ -2478,7 +2328,7 @@ function Library:SafeCallback(Func: (...any) -> ...any, ...: any)
     end
 
     local Result = table.pack(xpcall(Func, function(Error)
-        task.defer(error, debug.traceback(Error, 2))
+        Defer(error, debug.traceback(Error, 2))
         if Library.NotifyOnError and Library.Notify then
             Library:Notify(Error)
         end
@@ -2881,6 +2731,9 @@ function Library:MakeResizable(UI: GuiObject, DragFrame: GuiObject, Callback: ()
             table.remove(Library.Signals, IdxBegan)
         end
     end)
+
+    Library:GiveSignal(InputChanged)
+    Library:GiveSignal(InputBegan)
 end
 
 function Library:MakeCover(Holder: GuiObject, Place: string)
@@ -3431,7 +3284,7 @@ function Library:MakeBoxPopOut(Box: any, Options: {
             end
         end)
 
-        task.delay(Library.PopOutHoldTime, function()
+        Delay(Library.PopOutHoldTime, function()
             if (DragState :: any) ~= "Holding" or DragInput ~= Input then
                 return
             end
@@ -4405,10 +4258,9 @@ local function UpdateTooltipSize(Force: boolean?)
         return
     end
 
-    local MaxWidth = math.max(
-        40,
-        (workspace.CurrentCamera.ViewportSize.X - TooltipLabel.AbsolutePosition.X - 8) / Library.DPIScale
-    )
+    local Camera = workspace.CurrentCamera
+    local ViewportWidth = Camera and Camera.ViewportSize.X or 1280
+    local MaxWidth = math.max(40, (ViewportWidth - TooltipLabel.AbsolutePosition.X - 8) / Library.DPIScale)
 
     if
         not Force
@@ -6361,7 +6213,7 @@ do
             local ThisResetId = CopyColorResetId
             CopyColorButton.Text = "Copied color"
 
-            task.delay(1, function()
+            Delay(1, function()
                 if ColorPicker.Destroyed or ThisResetId ~= CopyColorResetId then
                     return
                 end
@@ -6381,7 +6233,7 @@ do
                 PasteColorButton.Text = "Pasted color"
             end
 
-            task.delay(1, function()
+            Delay(1, function()
                 if ColorPicker.Destroyed or ThisResetId ~= PasteColorResetId then
                     return
                 end
@@ -8614,7 +8466,7 @@ do
                     InputTextBox.Visible = true
                     DisplayLabel.Visible = false
 
-                    task.spawn(InputTextBox.CaptureFocus, InputTextBox)
+                    Spawn(InputTextBox.CaptureFocus, InputTextBox)
                     return
                 end
             end
@@ -10607,7 +10459,7 @@ do
             Depbox.Visible = true
             DepboxContainer.Visible = true
             if not Library.Searching then
-                task.defer(function()
+                Defer(function()
                     Depbox:Resize()
                 end)
             elseif not CancelSearch then
@@ -11180,13 +11032,13 @@ function Library:Notify(...)
         FakeBackground.Size = UDim2.fromOffset(math.max(TitleX, DescX) + 24 + ExtraWidth + CloseWidth, 0)
 
         if Library.Notifications[FakeBackground] then
-            task.defer(function()
+            Defer(function()
                 if Data.Destroyed or not FakeBackground.Parent then
                     return
                 end
 
                 if FakeBackground.AbsoluteSize.Y <= 0 then
-                    task.defer(function()
+                    Defer(function()
                         if Data.Destroyed or not FakeBackground.Parent then
                             return
                         end
@@ -11269,7 +11121,7 @@ function Library:Notify(...)
             })
             :Play()
 
-        task.delay(Library.NotifyTweenInfo.Time, function()
+        Delay(Library.NotifyTweenInfo.Time, function()
             Library.Notifications[FakeBackground] = nil
             if FakeBackground and not Library.Unloaded then
                 FakeBackground:Destroy()
@@ -11326,13 +11178,13 @@ function Library:Notify(...)
         Position = UDim2.fromOffset(0, 0),
     })):Play()
 
-    task.defer(function()
+    Defer(function()
         if not Data.Destroyed then
             Library:UpdateNotificationPositions(true)
         end
     end)
 
-    task.delay(Library.NotifyTweenInfo.Time, function()
+    Delay(Library.NotifyTweenInfo.Time, function()
         if Data.Persist then
             return
         elseif typeof(Data.Time) == "Instance" then
@@ -11369,12 +11221,30 @@ function Library:CreateWindow(WindowInfo)
     end
 
     WindowInfo = Library:Validate(WindowInfo, Templates.Window)
-    local ViewportSize: Vector2 = workspace.CurrentCamera.ViewportSize
+
+    --// Resolve the viewport without ever busy-waiting. The old Studio retry
+    --// loop had no exit: if the viewport never grew (or CurrentCamera was nil
+    --// and the read errored), CreateWindow spun forever and the caller's
+    --// script never returned. It now yields a bounded number of frames and
+    --// falls back to a sane size.
+    local function ReadViewport(): Vector2?
+        local Camera = workspace.CurrentCamera
+        return Camera and Camera.ViewportSize or nil
+    end
+
+    local ViewportSize: Vector2 = ReadViewport() or Vector2.new(1280, 720)
     if RunService:IsStudio() and ViewportSize.X <= 5 and ViewportSize.Y <= 5 then
-        repeat
-            ViewportSize = workspace.CurrentCamera.ViewportSize
+        for _ = 1, 30 do
             task.wait()
-        until ViewportSize.X > 5 and ViewportSize.Y > 5
+            ViewportSize = ReadViewport() or ViewportSize
+            if ViewportSize.X > 5 and ViewportSize.Y > 5 then
+                break
+            end
+        end
+    end
+
+    if ViewportSize.X <= 5 or ViewportSize.Y <= 5 then
+        ViewportSize = Vector2.new(1280, 720)
     end
 
     local MaxX = ViewportSize.X - 64
@@ -14252,7 +14122,7 @@ function Library:CreateWindow(WindowInfo)
             TrackTween(TweenService:Create(DialogOverlay, Library.TweenInfo, { BackgroundTransparency = 1 })):Play()
             CloseTween:Play()
 
-            task.delay(Library.TweenInfo.Time, function()
+            Delay(Library.TweenInfo.Time, function()
                 DialogOverlay:Destroy()
             end)
             Library.Dialogues[Idx] = nil
@@ -14427,7 +14297,7 @@ function Library:CreateWindow(WindowInfo)
                     Size = UDim2.new(1, 0, 0, 2)
                 })):Play()
 
-                task.delay(WaitTime, function()
+                Delay(WaitTime, function()
                     ButtonWrap:SetDisabled(false)
                     if ProgressBar then
                         TrackTween(TweenService:Create(ProgressBar, Library.TweenInfo, {
@@ -14512,7 +14382,7 @@ function Library:CreateWindow(WindowInfo)
                 FadeInstance(MainFrame, { "BackgroundTransparency" })
                 task.wait(FadeTime / 2)
             else
-                task.delay(FadeTime / 2, FadeInstance, MainFrame, { "BackgroundTransparency" })
+                Delay(FadeTime / 2, FadeInstance, MainFrame, { "BackgroundTransparency" })
             end
 
             for _, Instance in MainFrame:GetDescendants() do
@@ -14534,7 +14404,7 @@ function Library:CreateWindow(WindowInfo)
                 end
             end
 
-            task.delay(FadeTime, function()
+            Delay(FadeTime, function()
                 MainFrame.Visible = Library.Toggled
                 Fading = false
             end)
@@ -14672,7 +14542,7 @@ function Library:CreateWindow(WindowInfo)
         Window:SetSidebarWidth(WindowInfo.SidebarCompactWidth)
     end
     if WindowInfo.AutoShow and not Library.ActiveLoading then
-        task.spawn(Library.Toggle)
+        Spawn(Library.Toggle)
     end
 
     if Library.IsMobile then
@@ -14802,7 +14672,7 @@ function Library:CreateLoading(LoadingInfo)
     end)
 
     ScreenGui.DescendantRemoving:Connect(function(Instance)
-        task.defer(function()
+        Defer(function()
             if Instance.Parent and Instance:IsDescendantOf(ScreenGui) then
                 return
             end
@@ -15171,7 +15041,7 @@ function Library:CreateLoading(LoadingInfo)
         TrackTween(TweenService:Create(Container, Library.TweenInfo, { Size = UDim2.new(0, ShowSidebar and Loading.ContentWidth or Loading.WindowWidth, 1, 0) })):Play()
 
         if not ShowSidebar then
-            task.delay(Library.TweenInfo.Time, function()
+            Delay(Library.TweenInfo.Time, function()
                 if not Loading.ShowSidebar then
                     SideBar.Visible = false
                     SidebarDivider.Visible = false
@@ -15499,9 +15369,6 @@ function Library:Unload()
     Library.Unloaded = true
 
     local Co = coroutine.running()
-    if Track.owners[Co] == nil then
-        Track.owners[Co] = Trk
-    end
 
     local function DisconnectAll()
         for Connection in pairs(Trk.conns) do
@@ -15565,16 +15432,19 @@ function Library:Unload()
         pcall(ScreenGui.Destroy, ScreenGui)
     end
 
-    --// Cancel owned workers, never the caller's loader thread. A subsequent
-    --// execution can reuse that thread while this instance is being unloaded.
-    for Thread in pairs(Trk.threads) do
-        local Owner = Track.owners[Thread]
-        if Thread ~= Co and Thread ~= MainThread and (Owner == nil or Owner == Trk) then
+    --// Cancel the threads this library started. Threads that belong to other
+    --// scripts, or that merely wait on a signal, were never tracked, so they
+    --// are never cancelled mid-wait. The loader thread that called Unload is
+    --// always spared: a caller may reuse it for the next instance.
+    for Thread in pairs(Threads) do
+        if Thread ~= Co and Thread ~= MainThread then
             if not pcall(task.cancel, Thread) then
                 pcall(coroutine.close, Thread)
             end
         end
     end
+
+    table.clear(Threads)
 
     DisconnectAll()
 
@@ -15612,49 +15482,7 @@ function Library:Unload()
     table.clear(ActiveTabTweens)
     table.clear(NotifyOrder)
 
-    for Thread in pairs(Trk.threads) do
-        if Track.owners[Thread] == Trk then
-            Track.owners[Thread] = nil
-        end
-    end
-
-    Track.trackers[Trk] = nil
-    if Track.owners[Co] == Trk then
-        Track.owners[Co] = nil
-    end
-
-    if not next(Track.trackers) then
-        Uninstall()
-
-        --// Nothing else uses the tracker: drop every reference it holds,
-        --// including the pending ring (which keeps up to 512 strong
-        --// references to instances, connections and threads) and the
-        --// thread->creator map, then publish the empty state by dropping the
-        --// global. A later execution finds no tracker, creates a fresh one
-        --// and reinstalls the hooks on its own.
-        if typeof(Track.pending) == "table" then
-            table.clear(Track.pending)
-        end
-
-        Track.pn = 0
-
-        if Track.pendingRefs then
-            table.clear(Track.pendingRefs)
-        end
-
-        getgenv().__obsidian_track__ = nil
-    else
-        --// Other library instances are still alive and share the tracker, so
-        --// only this instance's own slot data may go. Clearing the shared
-        --// tables here used to wipe a live instance's thread bookkeeping.
-        if Track.pendingRefs then
-            for Thread, Owner in pairs(Track.pendingRefs) do
-                if Owner == Co or Track.owners[Owner] == nil then
-                    Track.pendingRefs[Thread] = nil
-                end
-            end
-        end
-    end
+    table.clear(Threads)
 
     table.clear(Trk.conns)
     table.clear(Trk.threads)

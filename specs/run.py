@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-SPECS = ["unload.py", "parenting.py", "threads.py", "validate.py", "assets.py", "addons.py", "atomic.py", "listing.py", "ignore.py", "purge.py", "tweens.py", "shared.py", "reload.py", "richtext.py", "cursor.py"]
+SPECS = ["unload.py", "parenting.py", "threads.py", "hostgame.py", "validate.py", "assets.py", "addons.py", "atomic.py", "listing.py", "ignore.py", "purge.py", "tweens.py", "shared.py", "reload.py", "richtext.py", "cursor.py"]
 
 
 def main() -> int:

@@ -2,7 +2,26 @@
 
 ```diff
 [fixed]
-+ Unload no longer cancels the caller's loader thread or workers reassigned to a replacement library
++ The library no longer hooks the Luau VM. Loading used to call hookfunction on
+  Instance.new, coroutine.create/resume/wrap and task.spawn/defer/delay, plus
+  hookmetamethod on the shared RBXScriptSignal.__index, so every instance,
+  thread and signal connection in the entire client ran through this module.
+  On games with per-frame particle systems that overhead stalled or crashed the
+  client; a stale tracker left by an older version is now undone on load
++ Instance and thread ownership is tracked explicitly and locally (Own,
+  TrackThread), so Unload still cancels its own workers and destroys its own
+  instances without any global state
++ MakeResizable's input connections are now registered for cleanup; previously
+  they were never disconnected on unload
++ CreateWindow's Studio viewport retry loop is bounded and tolerates a nil
+  CurrentCamera; it used to spin forever if the viewport never grew
++ The render-step cursor binding name is unique per instance; it was derived
+  from tostring({}) and a garbage-collected address collision could unbind
+  another script's render step
++ GetTextBounds and tooltip measurement tolerate a nil CurrentCamera (respawns,
+  teleports) instead of error-spamming every frame, and destroy their
+  GetTextBoundsParams instead of leaking one per measurement
++ Unload no longer cancels the caller's loader thread
 + Unload preserves the global Library reference if a replacement was loaded during cleanup
 + Shared hidden-UI parent containers are no longer treated as script-owned instances during cleanup
 + GUI parenting falls back to CoreGui when gethui returns a detached cached container
@@ -11,7 +30,7 @@
 + Unload purges every live handle (ScreenGui/Window/LocalPlayer/Cursor) and empties every registry
 + Unload replaces all methods with inert stubs so a retained Library cannot reach the destroyed GUI
 + Unload cancels every tween it created, including the forever-repeating spinners
-+ Unload clears the shared tracker only when it is the last instance; until then live instances keep theirs
++ Each instance owns its tracking tables, so unloading one can never disturb another
 + Unload stops notification timer threads and key-picker waits that used to poll after the GUI was gone
 + GiveSignal disconnects instead of accumulating once the library is unloaded
 + Unload restores the system cursor and releases the ThemeManager addon global
@@ -36,7 +55,7 @@
 + ThemeManager applies an empty BackgroundImage (clears the image) instead of ignoring it
 + SetBackgroundImage accepts an empty value to clear the background
 + WaitForEvent cancels its timeout task and cannot double-fire
-+ coroutine.resume only adopts threads the library created, never unrelated ones
++ Only threads the library starts are cancelled; threads waiting on signals are left alone
 
 [changes]
 + Asset and icon-module URLs are pinned to a reviewed revision

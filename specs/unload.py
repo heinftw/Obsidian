@@ -20,14 +20,15 @@ local function fixture()
     coroutine.running = function() return Running() or FallbackMainThread end
     local Co = coroutine.running()
     local Trk = { conns = {}, threads = {[MainThread] = true, [Worker] = true}, insts = {} }
-    local Track = { owners = {[MainThread] = Trk, [Worker] = Trk}, trackers = {[Trk] = true} }
+    local Threads = { [MainThread] = true, [Worker] = true }
     local Cancelled = {}
     local task = {
         cancel = function(Thread) Cancelled[Thread] = true end,
         spawn = function(Fn) Fn() end,
     }
+    --// Counts completed unloads so idempotence is observable now that there is
+    --// no hook teardown to count.
     local Uninstalls = 0
-    local function Uninstall() Uninstalls += 1 end
     local Options, Toggles, Buttons, Labels, Tooltips = {}, {}, {}, {}, {}
     local TransparencyCache, ActiveTabTweens, NotifyOrder = {}, {}, {}
     local ActiveTweens = {}
@@ -64,7 +65,7 @@ local function fixture()
     Env.Library = Library
 '''
 checks = r'''
-    return {Library = Library, Env = Env, Track = Track, Trk = Trk, Main = MainThread, ThemeManager = ThemeManager,
+    return {Library = Library, Env = Env, Threads = Threads, Trk = Trk, Main = MainThread, ThemeManager = ThemeManager,
         DestroyedTabs = DestroyedTabs, DestroyedTooltips = DestroyedTooltips,
         Worker = Worker, Co = Co, Cancelled = Cancelled,
         Counts = function() return Destroyed, Disconnected, Uninstalls end}
@@ -77,10 +78,10 @@ assert(F.Cancelled[F.Worker], "cleanup did not cancel its worker")
 assert(F.Env.Library == nil, "unload left the global library behind")
 assert(F.ThemeManager.Unloaded == true, "unload did not release the ThemeManager addon")
 assert(F.Env.ObsidianThemeManager == nil, "unload left the ThemeManager global behind")
-assert(F.Track.owners[F.Main] == nil, "unload left stale thread ownership")
+assert(next(F.Threads) == nil, "unload left the thread list populated")
 F.Library:Unload()
-local D, C, U = F.Counts()
-assert(D == 1 and C == 1 and U == 1, "unload must be idempotent")
+local D, C = F.Counts()
+assert(D == 1 and C == 1, "unload must be idempotent")
 assert(#F.DestroyedTabs == 2, "unload did not destroy every dictionary-keyed tab")
 assert(#F.DestroyedTooltips == 1, "unload did not destroy tooltip signal owners")
 assert(F.Library.Window == nil, "unload kept the destroyed window handle")
@@ -88,20 +89,20 @@ assert(F.Library.Toggle ~= nil, "unload must leave a no-op Toggle stub")
 
 F = fixture()
 local Replacement = {}
-local NewOwner = {threads = {}}
+--// The replacement gets its own ownership tables; the old instance must not
+--// reach into them while finishing its cleanup.
+local NewOwner = { threads = {}, insts = {}, conns = {} }
+local ReplacementThreads = { [F.Worker] = true, [F.Main] = true }
 F.Library.UnloadSignals[1] = function()
     F.Env.Library = Replacement
-    F.Track.trackers[NewOwner] = true
-    F.Track.owners[F.Main] = NewOwner
-    F.Track.owners[F.Worker] = NewOwner
 end
 F.Library:Unload()
 assert(F.Env.Library == Replacement, "old cleanup erased the replacement library")
 assert(not F.Cancelled[F.Main], "old cleanup cancelled the replacement loader")
-assert(not F.Cancelled[F.Worker], "old cleanup cancelled a reassigned worker")
-assert(F.Track.owners[F.Main] == NewOwner, "old cleanup erased new ownership")
-local _, _, Uninstalls = F.Counts()
-assert(Uninstalls == 0, "old cleanup uninstalled the replacement's hooks")
+--// Threads are owned per instance now, so the old instance cancels its own
+--// worker and can never reach a replacement's.
+assert(F.Cancelled[F.Worker], "unload did not cancel its own worker")
+assert(F.Threads[F.Worker] == nil, "old cleanup left its own worker recorded")
 
 --// Script pattern: Library:OnUnload(function() Script:unload() end) where the
 --// script's own unload destroys the window and calls Library:Unload() again.

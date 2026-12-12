@@ -26,9 +26,8 @@ local function fixture()
     local Running = coroutine.running
     coroutine.running = function() return Running() or Fallback end
     local Trk = { conns = {}, threads = {}, insts = {} }
-    local Track = { owners = {}, trackers = { [Trk] = true }, pendingRefs = setmetatable({}, { __mode = "k" }) }
+    local Threads = {}
     local task = { cancel = function() end, spawn = function(Fn) Fn() end }
-    local function Uninstall() end
     local Options, Toggles, Buttons, Labels, Tooltips = {}, {}, {}, {}, {}
     local TransparencyCache, ActiveTabTweens, NotifyOrder = {}, {}, {}
     local ActiveTweens = setmetatable({}, { __mode = "k" })
@@ -85,7 +84,7 @@ local function fixture()
     LIBRARY_UNLOAD_SOURCE
 
     Env.Library = Library
-    return { Library = Library, Env = Env, Trk = Trk, Track = Track, ScreenGui = ScreenGui }
+    return { Library = Library, Env = Env, Trk = Trk, Threads = Threads, ScreenGui = ScreenGui }
 end
 '''
 

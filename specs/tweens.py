@@ -40,15 +40,8 @@ local function fixture()
     local Running = coroutine.running
     coroutine.running = function() return Running() or Fallback end
     local Trk = { conns = {}, threads = {}, insts = {} }
-    local Track = {
-        owners = {},
-        trackers = { [Trk] = true },
-        pendingRefs = setmetatable({}, { __mode = "k" }),
-        pending = { "a-pending-instance", "a-pending-conn" },
-        pn = 2,
-    }
+    local Threads = {}
     local task = { cancel = function() end, spawn = function(Fn) Fn() end }
-    local function Uninstall() end
     local Options, Toggles, Buttons, Labels, Tooltips = {}, {}, {}, {}, {}
     local TransparencyCache, ActiveTabTweens, NotifyOrder = {}, {}, {}
     --// Tween registry lives at module scope in Library.lua.
@@ -90,7 +83,7 @@ local function fixture()
 
     Env.Library = Library
     return {
-        Library = Library, Env = Env, Trk = Trk, Track = Track,
+        Library = Library, Env = Env, Trk = Trk, Threads = Threads,
         TweenService = TweenService, Created = Created,
         Cancelled = Cancelled, Destroyed = Destroyed, StopTween = StopTween,
         TrackTween = TrackTween,
@@ -125,13 +118,11 @@ for _, Tween in ipairs(F.Cancelled) do
 end
 assert(SpinnerCancelled, "unload did not cancel the repeating tween")
 
---// The shared tracker must be gone and its pending ring emptied.
-assert(F.Env.__obsidian_track__ == nil, "unload left the tracker global behind")
-local PendingCount = 0
-for _ in pairs(F.Track.pending) do PendingCount += 1 end
-assert(PendingCount == 0, "unload left " .. PendingCount .. " pending tracker entries")
+--// Nothing global is published, and the instance-local records are released.
+assert(F.Env.__obsidian_track__ == nil, "unload published a tracker global")
+assert(next(F.Threads) == nil, "unload left its thread list populated")
 
-print("PASS: unload cancels live tweens and clears the tracker")
+print("PASS: unload cancels live tweens and releases its own records")
 '''
 
 fixture = fixture.replace("    TWEEN_HELPERS", "\n".join("    " + l for l in helpers.splitlines()))
