@@ -110,7 +110,8 @@ erroring. It does not ship a server-side variant.
   cancellation, shared-tracker scoping and reload), GUI parenting, thread
   ownership, option validation, custom assets, addon path handling, atomic
   config/theme writes (including rollback when a write fails), the config/theme
-  listings and the SaveManager ignore list. Run the whole suite with
+  listings, the SaveManager ignore list and rich-text measurement. Run the whole
+  suite with
   `python3 specs/run.py path/to/luau` (any stock Luau CLI works; the specs mock
   Roblox instances, so no Roblox runtime is needed).
 - `Example.lua` is the manual integration test; run it in an executor after

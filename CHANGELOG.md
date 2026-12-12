@@ -18,6 +18,8 @@
 + Library:Validate no longer returns (and lets callers mutate) shared templates
 + Library:CreateWindow rejects a second window and use after Unload
 + Notify treats missing Title/Description as nil instead of the string "nil"
++ Text measurement no longer throws "Error parsing rich text" on tooltips/labels
+  containing "<", ">" or a bare "&"; it retries as plain text and never breaks a hover
 + Forced asset re-downloads invalidate the cached getcustomasset handle
 + SetDPIScale, SetCornerRadius, SetTotalSteps, ChangeStep and SetNotifySide validate input
 + SaveManager/ThemeManager reject path traversal in folder, config and theme names
@@ -41,7 +43,7 @@
 + init.luau uses @self requires and no longer exports a nil Types value
 + Library.d.luau declares the implemented methods and drops phantom ones
 + UNC.yml and .vscode/globals.d.luau declare hookfunction/hookmetamethod/loadstring/files APIs
-+ tests are no longer gitignored; specs/ ships an executable regression suite (thirteen specs)
++ tests are no longer gitignored; specs/ ships an executable regression suite (fourteen specs)
 + README documents quick start, lifecycle, addons, troubleshooting and development
 ```
 

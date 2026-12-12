@@ -2395,6 +2395,10 @@ function Library:GetTextBounds(Text: string, Font: Font, Size: number, Width: nu
     local Scale = Library.DPIScale
     local Params = Instance.new("GetTextBoundsParams")
     Params.Text = Text
+    --// Text here is often caller-supplied (tooltips, labels, notification
+    --// titles). With RichText on, a "<", ">" or bare "&" in that text throws
+    --// "Error parsing rich text" on every hover. Measure the markup first so
+    --// valid tags still size correctly, then fall back to plain text.
     Params.RichText = true
     Params.Font = Font
     Params.Size = Size * Scale
@@ -2404,7 +2408,18 @@ function Library:GetTextBounds(Text: string, Font: Font, Size: number, Width: nu
         Params.Width = workspace.CurrentCamera.ViewportSize.X - 32
     end
 
-    local Bounds = TextService:GetTextBoundsAsync(Params)
+    local Success, Bounds = pcall(TextService.GetTextBoundsAsync, TextService, Params)
+    if not Success then
+        Params.RichText = false
+        Success, Bounds = pcall(TextService.GetTextBoundsAsync, TextService, Params)
+    end
+
+    if not Success or typeof(Bounds) ~= "Vector2" then
+        --// Last resort so a blocked/failing measurement never breaks a hover:
+        --// approximate from character count.
+        return math.ceil(#Text * Size * 0.6), math.ceil(Size * 1.2)
+    end
+
     return math.ceil(Bounds.X / Scale), math.ceil(Bounds.Y / Scale)
 end
 
