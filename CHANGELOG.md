@@ -15,6 +15,8 @@
 + Unload stops notification timer threads and key-picker waits that used to poll after the GUI was gone
 + GiveSignal disconnects instead of accumulating once the library is unloaded
 + Unload restores the system cursor and releases the ThemeManager addon global
++ The in-game cursor is no longer left hidden after closing the menu; the original
+  state is captured once and only restored by the instance that overrode it
 + Library:Validate no longer returns (and lets callers mutate) shared templates
 + Library:CreateWindow rejects a second window and use after Unload
 + Notify treats missing Title/Description as nil instead of the string "nil"
@@ -43,7 +45,7 @@
 + init.luau uses @self requires and no longer exports a nil Types value
 + Library.d.luau declares the implemented methods and drops phantom ones
 + UNC.yml and .vscode/globals.d.luau declare hookfunction/hookmetamethod/loadstring/files APIs
-+ tests are no longer gitignored; specs/ ships an executable regression suite (fourteen specs)
++ tests are no longer gitignored; specs/ ships an executable regression suite (fifteen specs)
 + README documents quick start, lifecycle, addons, troubleshooting and development
 ```
 

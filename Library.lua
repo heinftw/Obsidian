@@ -2213,14 +2213,42 @@ do
     })
 end
 
+--// The system cursor is shared with the game, so the library must never write
+--// a state it did not create. `OriginalMouseIconEnabled` used to be re-captured
+--// on every window open, which recorded whatever transient value the game had
+--// at that instant (lock-on cameras, cinematics and tool equips all hide the
+--// cursor). Restoring that stale value left the in-game cursor permanently
+--// hidden; it reappeared only while the menu was open because the open branch
+--// forces the icon back on.
+--
+--// The value captured once at construction (Library.OriginalMouseIconEnabled)
+--// is the only state this library restores to, and only after it has actually
+--// overridden the icon itself.
+local MouseIconOverridden = false
+
+local function SetMouseIconVisible(Visible: boolean)
+    MouseIconOverridden = true
+    UserInputService.MouseIconEnabled = Visible
+end
+
+--// Idempotent: safe to call from a render step, from the toggle handler, from
+--// a destroyed window, or repeatedly from Unload. It cannot clobber a value the
+--// game or another script set once this library has already restored.
 local function RestoreMouseIcon()
-    pcall(function() 
+    pcall(function()
         RunService:UnbindFromRenderStep(Library.ShowCursorBinding)
-        RunService.RenderStepped:Wait()
     end)
 
-    UserInputService.MouseIconEnabled = Library.OriginalMouseIconEnabled
-    if Cursor then Cursor.Visible = false end
+    if MouseIconOverridden then
+        MouseIconOverridden = false
+        pcall(function()
+            UserInputService.MouseIconEnabled = Library.OriginalMouseIconEnabled
+        end)
+    end
+
+    if Cursor then
+        Cursor.Visible = false
+    end
 end
 
 --// Notification \\--
@@ -14520,11 +14548,12 @@ function Library:CreateWindow(WindowInfo)
 
         if Library.Toggled and not Library.IsMobile then
             local ShowCursorBinding = Library.ShowCursorBinding
-            Library.OriginalMouseIconEnabled = UserInputService.MouseIconEnabled
 
+            --// Never re-capture here: whatever value the game has while the
+            --// menu opens is not "the original" state to restore to later.
             pcall(function() RunService:UnbindFromRenderStep(ShowCursorBinding) end)
             RunService:BindToRenderStep(ShowCursorBinding, Enum.RenderPriority.Last.Value, function()
-                UserInputService.MouseIconEnabled = not Library.ShowCustomCursor
+                SetMouseIconVisible(not Library.ShowCustomCursor)
 
                 Cursor.Position = UDim2.fromOffset(Mouse.X, Mouse.Y)
                 Cursor.Visible = Library.ShowCustomCursor
@@ -15726,9 +15755,9 @@ function Library:Unload()
         Library[Key] = function(...) end
     end
 
-    --// Restore the mouse cursor state the library may have taken over. The
-    --// helper waits a frame, so it runs without blocking unload.
-    task.spawn(RestoreMouseIcon)
+    --// Restore the cursor synchronously: the helper no longer yields, and
+    --// deferring it let a reloaded library capture the stale hidden state.
+    RestoreMouseIcon()
 
     --// Release the addon global too: it is set by addons/ThemeManager.lua
     --// and otherwise keeps the unloaded instance (and its GUI) reachable.
