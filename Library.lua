@@ -2731,9 +2731,6 @@ function Library:MakeResizable(UI: GuiObject, DragFrame: GuiObject, Callback: ()
             table.remove(Library.Signals, IdxBegan)
         end
     end)
-
-    Library:GiveSignal(InputChanged)
-    Library:GiveSignal(InputBegan)
 end
 
 function Library:MakeCover(Holder: GuiObject, Place: string)
@@ -4254,7 +4251,14 @@ local LastTooltipText = ""
 local LastTooltipMaxWidth = 0
 
 local function UpdateTooltipSize(Force: boolean?)
-    if Library.Unloaded or not TooltipLabel.Visible then
+    --// The AbsolutePosition listener stays connected to the label, so this
+    --// runs after Unload too. Guard the label itself: reading a property on a
+    --// destroyed instance raised every frame the tooltip moved.
+    if Library.Unloaded or not TooltipLabel or not TooltipLabel.Parent then
+        return
+    end
+
+    if not TooltipLabel.Visible then
         return
     end
 
@@ -14350,6 +14354,13 @@ function Library:CreateWindow(WindowInfo)
     end
 
     function Window:Toggle(Value: boolean?)
+        --// ActiveLoading.Destroy calls Toggle(true) while Unload is tearing
+        --// down, after the ScreenGui is gone. Without this guard that revived
+        --// a destroyed window and re-bound the cursor render step.
+        if Library.Unloaded or not (MainFrame and MainFrame.Parent) then
+            return
+        end
+
         if Fading then
             return
         end
@@ -14423,13 +14434,21 @@ function Library:CreateWindow(WindowInfo)
             --// menu opens is not "the original" state to restore to later.
             pcall(function() RunService:UnbindFromRenderStep(ShowCursorBinding) end)
             RunService:BindToRenderStep(ShowCursorBinding, Enum.RenderPriority.Last.Value, function()
-                SetMouseIconVisible(not Library.ShowCustomCursor)
-
-                Cursor.Position = UDim2.fromOffset(Mouse.X, Mouse.Y)
-                Cursor.Visible = Library.ShowCustomCursor
-
+                --// Check the exit condition FIRST. The old body touched the
+                --// destroyed Cursor before checking whether the library was
+                --// still alive, so a single error there skipped the unbind and
+                --// left this callback installed for the rest of the session,
+                --// re-forcing the mouse icon every single frame.
                 if Library.Unloaded == true or not (Library.Toggled and ScreenGui and ScreenGui.Parent) then
                     RestoreMouseIcon()
+                    return
+                end
+
+                SetMouseIconVisible(not Library.ShowCustomCursor)
+
+                if Cursor then
+                    Cursor.Position = UDim2.fromOffset(Mouse.X, Mouse.Y)
+                    Cursor.Visible = Library.ShowCustomCursor
                 end
             end)
         elseif not Library.Toggled then
@@ -15368,6 +15387,22 @@ function Library:Unload()
     end
     Library.Unloaded = true
 
+    --// Take the GUI off screen first, before any callback can run. Everything
+    --// below this point is teardown of things the player can no longer see, so
+    --// a throw in an element callback, a user unload handler or a stale
+    --// connection can never leave a visible-but-dead window behind. That was
+    --// the "I pressed unload and the UI froze" report: the window stayed
+    --// parented while its handlers had already been disconnected.
+    pcall(function()
+        if ScreenGui then
+            ScreenGui:Destroy()
+        end
+    end)
+
+    pcall(function()
+        RunService:UnbindFromRenderStep(Library.ShowCursorBinding)
+    end)
+
     local Co = coroutine.running()
 
     local function DisconnectAll()
@@ -15378,12 +15413,15 @@ function Library:Unload()
         end
     end
 
-    --// Disconnect connections
+    --// Disconnect connections. Each Disconnect is isolated: this loop runs
+    --// BEFORE the GUI is destroyed, so a single throwing connection used to
+    --// abort Unload with the window still parented -- leaving a menu that is
+    --// visible but has no handlers left, i.e. frozen and undraggable.
     for Index = #Library.Signals, 1, -1 do
         local Connection = table.remove(Library.Signals, Index)
 
         if Connection and Connection.Connected then
-            Connection:Disconnect()
+            pcall(Connection.Disconnect, Connection)
         end
     end
 
@@ -15428,9 +15466,14 @@ function Library:Unload()
         pcall(Library.ActiveLoading.Destroy, Library.ActiveLoading)
     end
 
-    if ScreenGui then
-        pcall(ScreenGui.Destroy, ScreenGui)
-    end
+    --// (GUI and render step were already released at the top of Unload.)
+
+    --// Drop the GUI locals too. They are captured by the closures below and
+    --// by any render-step callback that outlives this function; nulling them
+    --// is what guarantees post-unload code cannot touch a destroyed tree.
+    Cursor = nil
+    CursorCross = nil
+    CursorCustomImage = nil
 
     --// Cancel the threads this library started. Threads that belong to other
     --// scripts, or that merely wait on a signal, were never tracked, so they

@@ -2,6 +2,19 @@
 
 ```diff
 [fixed]
++ Unload takes the GUI off screen before running any callback, so a throwing
+  connection, element Destroy or user unload handler can no longer abort
+  teardown and leave a visible-but-dead window ("I pressed unload and the UI
+  froze, cannot drag or anything"). Signal disconnects are individually pcall'd
++ The cursor render step checks the exit condition before touching the Cursor;
+  a throw there used to skip its own unbind and leave it re-forcing the mouse
+  icon every frame for the rest of the session. It is also unbound explicitly
+  from Unload now
++ Window:Toggle is inert after unload; ActiveLoading.Destroy called it mid
+  teardown and revived a destroyed window
++ Tooltip measurement is nil-safe; its AbsolutePosition listener outlives
+  Unload and used to error on every mouse move
++ MakeResizable registered its input connections twice
 + The library no longer hooks the Luau VM. Loading used to call hookfunction on
   Instance.new, coroutine.create/resume/wrap and task.spawn/defer/delay, plus
   hookmetamethod on the shared RBXScriptSignal.__index, so every instance,

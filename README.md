@@ -107,7 +107,8 @@ erroring. It does not ship a server-side variant.
 - `selene.toml` + `UNC.yml` configure linting, `.stylua.toml` formatting.
 - `specs/` contains executable Luau regression scripts covering unload (including
   a script's own destroy-then-unload callback, handle/registry purging, tween
-  cancellation, instance isolation and reload), GUI parenting, the guarantee
+  cancellation, instance isolation, reload and post-unload connection/
+  render-step leakage), GUI parenting, the guarantee
   that the library installs **no VM hooks and never wraps host-game code**,
   thread ownership, option validation, custom assets, addon path handling,
   atomic config/theme writes (including rollback when a write fails), the
