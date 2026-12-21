@@ -1,9 +1,18 @@
-local cloneref = (cloneref or clonereference or function(instance: any)
+local CloneReference = cloneref or clonereference or function(instance: any)
     return instance
-end)
-local CoreGui: CoreGui = cloneref(game:GetService("CoreGui"))
-local GuiService: GuiService = cloneref(game:GetService("GuiService"))
+end
+local function cloneref(instance: any)
+    -- Some executors return nil for CoreGui before their UI bridge is ready;
+    -- their cloneref then throws instead of preserving the original value.
+    if instance == nil then
+        return nil
+    end
+    local Ok, Reference = pcall(CloneReference, instance)
+    return if Ok and Reference ~= nil then Reference else instance
+end
 local Players: Players = cloneref(game:GetService("Players"))
+local CoreGui: CoreGui? = cloneref(game:GetService("CoreGui"))
+local GuiService: GuiService = cloneref(game:GetService("GuiService"))
 local RunService: RunService = cloneref(game:GetService("RunService"))
 local SoundService: SoundService = cloneref(game:GetService("SoundService"))
 local UserInputService: UserInputService = cloneref(game:GetService("UserInputService"))
